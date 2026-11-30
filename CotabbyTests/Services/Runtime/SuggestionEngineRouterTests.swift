@@ -61,7 +61,7 @@ final class SuggestionEngineRouterRoutingTests: XCTestCase {
     }
 
     private func makeDefaults() -> UserDefaults {
-        let suiteName = "cotabby.test.router.\(UUID().uuidString)"
+        let suiteName = TestDefaults.uniqueSuiteName("cotabby.test.router.")
         suiteNames.append(suiteName)
         return UserDefaults(suiteName: suiteName)!
     }

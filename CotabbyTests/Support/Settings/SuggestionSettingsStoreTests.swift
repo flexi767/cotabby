@@ -860,7 +860,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     private func makeIsolatedDefaults() -> UserDefaults {
-        let suiteName = "cotabby.test.settingsStore.\(UUID().uuidString)"
+        let suiteName = TestDefaults.uniqueSuiteName("cotabby.test.settingsStore.")
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         addTeardownBlock {

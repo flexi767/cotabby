@@ -11,7 +11,7 @@ final class SuggestionSettingsDomainTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        suiteName = "cotabby.test.settingsDomains.\(UUID().uuidString)"
+        suiteName = TestDefaults.uniqueSuiteName("cotabby.test.settingsDomains.")
         defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
     }

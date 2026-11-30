@@ -176,7 +176,7 @@ final class LanguageMigrationTests: XCTestCase {
     }
 
     private func makeUserDefaults() -> UserDefaults {
-        let suiteName = "LanguageMigrationTests-\(UUID().uuidString)"
+        let suiteName = TestDefaults.uniqueSuiteName("LanguageMigrationTests-")
         guard let userDefaults = UserDefaults(suiteName: suiteName) else {
             XCTFail("Expected an isolated UserDefaults suite")
             return .standard

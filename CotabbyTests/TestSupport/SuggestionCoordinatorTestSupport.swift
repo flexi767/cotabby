@@ -342,12 +342,12 @@ func makeCoordinatorRig(
         spellChecker: CurrentWordSpellChecker(),
         symSpellCorrector: SymSpellCorrector(preloadLanguage: nil),
         qualityMetricsStore: SuggestionQualityMetricsStore(
-            userDefaults: UserDefaults(suiteName: "CotabbyTests.rig.quality.\(UUID().uuidString)") ?? .standard
+            userDefaults: UserDefaults(suiteName: TestDefaults.uniqueSuiteName("CotabbyTests.rig.quality.")) ?? .standard
         ),
         // Per-rig defaults suite: phrase memory persists, and a test must never learn from (or write
         // into) the phrases of whoever is running the suite.
         phraseMemoryStore: PhraseMemoryStore(
-            defaults: UserDefaults(suiteName: "CotabbyTests.rig.phrases.\(UUID().uuidString)") ?? .standard
+            defaults: UserDefaults(suiteName: TestDefaults.uniqueSuiteName("CotabbyTests.rig.phrases.")) ?? .standard
         ),
         personalWordStore: PersonalWordStore(
             fileURL: FileManager.default.temporaryDirectory
@@ -356,11 +356,11 @@ func makeCoordinatorRig(
         // Same isolation for the usage log: its own defaults suite (so it starts off) and a file in
         // the test's temporary directory, never the app's real log.
         suggestionUsageLog: SuggestionUsageLog(
-            userDefaults: UserDefaults(suiteName: "CotabbyTests.rig.usage.\(UUID().uuidString)") ?? .standard,
+            userDefaults: UserDefaults(suiteName: TestDefaults.uniqueSuiteName("CotabbyTests.rig.usage.")) ?? .standard,
             fileURL: FileManager.default.temporaryDirectory
                 .appendingPathComponent("CotabbyTests-usage-\(UUID().uuidString).jsonl")
         ),
-        userDefaults: UserDefaults(suiteName: "CotabbyTests.rig.\(UUID().uuidString)") ?? .standard
+        userDefaults: UserDefaults(suiteName: TestDefaults.uniqueSuiteName("CotabbyTests.rig.")) ?? .standard
     )
     let rig = CoordinatorRig(
         coordinator: coordinator,

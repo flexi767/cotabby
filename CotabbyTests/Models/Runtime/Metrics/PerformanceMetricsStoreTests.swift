@@ -27,7 +27,7 @@ final class PerformanceMetricsStoreTests: XCTestCase {
     }
 
     private func makeUserDefaults() -> UserDefaults {
-        let suiteName = "io.cotabby.tests.PerformanceMetricsStoreTests-\(UUID().uuidString)"
+        let suiteName = TestDefaults.uniqueSuiteName("io.cotabby.tests.PerformanceMetricsStoreTests-")
         guard let userDefaults = UserDefaults(suiteName: suiteName) else {
             XCTFail("Expected an isolated UserDefaults suite")
             return .standard

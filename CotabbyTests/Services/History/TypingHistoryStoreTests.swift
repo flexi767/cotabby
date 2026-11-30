@@ -76,7 +76,7 @@ final class TypingHistoryStoreTests: XCTestCase {
     override func setUp() {
         super.setUp()
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("typing-history-\(UUID().uuidString)")
-        suiteName = "cotabby.test.typingHistory.\(UUID().uuidString)"
+        suiteName = TestDefaults.uniqueSuiteName("cotabby.test.typingHistory.")
         defaults = UserDefaults(suiteName: suiteName)!
     }
 

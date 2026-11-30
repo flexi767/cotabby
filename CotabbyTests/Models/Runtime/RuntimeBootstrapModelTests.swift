@@ -53,7 +53,7 @@ final class RuntimeBootstrapModelTests: XCTestCase {
     }
 
     private func makeUserDefaults() -> UserDefaults {
-        let suiteName = "io.cotabby.tests.RuntimeBootstrapModelTests-\(UUID().uuidString)"
+        let suiteName = TestDefaults.uniqueSuiteName("io.cotabby.tests.RuntimeBootstrapModelTests-")
         guard let userDefaults = UserDefaults(suiteName: suiteName) else {
             XCTFail("Expected an isolated UserDefaults suite")
             return .standard

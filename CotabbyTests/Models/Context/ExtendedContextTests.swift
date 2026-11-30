@@ -139,7 +139,7 @@ final class ExtendedContextTests: XCTestCase {
     /// Each settings-model test gets its own isolated UserDefaults so state cannot leak between
     /// cases, and the suite is removed again at teardown so runs do not accumulate plist files.
     private func makeIsolatedDefaults() -> UserDefaults {
-        let suiteName = "cotabby.test.extendedContext.\(UUID().uuidString)"
+        let suiteName = TestDefaults.uniqueSuiteName("cotabby.test.extendedContext.")
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }

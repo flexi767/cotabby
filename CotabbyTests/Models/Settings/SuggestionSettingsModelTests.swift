@@ -15,7 +15,7 @@ final class SuggestionSettingsModelTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        suiteName = "cotabby.test.settingsModel.\(UUID().uuidString)"
+        suiteName = TestDefaults.uniqueSuiteName("cotabby.test.settingsModel.")
         defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
     }
@@ -252,7 +252,7 @@ final class SuggestionSettingsModelTests: XCTestCase {
 
         // A model freshly loaded on a clean suite IS the default state; compare field-for-field so a
         // dropped assignment in `resetToDefaults` (or a missed store key) fails here.
-        let pristineSuite = "cotabby.test.settingsModel.pristine.\(UUID().uuidString)"
+        let pristineSuite = TestDefaults.uniqueSuiteName("cotabby.test.settingsModel.pristine.")
         let pristineDefaults = UserDefaults(suiteName: pristineSuite)!
         pristineDefaults.removePersistentDomain(forName: pristineSuite)
         addTeardownBlock { pristineDefaults.removePersistentDomain(forName: pristineSuite) }

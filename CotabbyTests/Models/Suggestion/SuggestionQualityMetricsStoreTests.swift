@@ -9,7 +9,7 @@ final class SuggestionQualityMetricsStoreTests: XCTestCase {
     private static let countersKey = "cotabbyQualityMetricsCounters"
 
     private func freshDefaults() -> UserDefaults {
-        let suiteName = "CotabbyTests.qualityMetrics.\(UUID().uuidString)"
+        let suiteName = TestDefaults.uniqueSuiteName("CotabbyTests.qualityMetrics.")
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }

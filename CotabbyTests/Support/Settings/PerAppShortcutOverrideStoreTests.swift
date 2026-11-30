@@ -161,7 +161,7 @@ final class PerAppShortcutOverrideStoreTests: XCTestCase {
     }
 
     private func makeIsolatedDefaults() -> UserDefaults {
-        let suiteName = "cotabby.test.perAppOverride.\(UUID().uuidString)"
+        let suiteName = TestDefaults.uniqueSuiteName("cotabby.test.perAppOverride.")
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         addTeardownBlock {
