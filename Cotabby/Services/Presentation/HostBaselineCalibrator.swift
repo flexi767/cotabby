@@ -509,10 +509,10 @@ final class HostBaselineCalibrator {
     /// scored 0.95. Whole pixels in, the copy is exact.
     private func capture(_ requested: CGRect) async throws -> (CapturedStrip, CGRect) {
         let content = try await currentShareableContent()
-        let desktop = NSScreen.screens.map(\.frame).reduce(into: CGRect.null) { $0 = $0.union($1) }
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let scale = NSScreen.screens.first { $0.frame.contains(CGPoint(x: requested.midX, y: requested.midY)) }?.backingScaleFactor ?? 2
         let strip = Self.snappedToPixels(requested, scale: scale)
-        let stripCG = CGRect(x: strip.minX, y: desktop.maxY - strip.maxY, width: strip.width, height: strip.height)
+        let stripCG = DisplayCoordinateConverter.flippedGlobalRect(strip, primaryDisplayHeight: primaryHeight)
         guard let display = content.displays.first(where: { $0.frame.contains(CGPoint(x: stripCG.midX, y: stripCG.midY)) }) else {
             throw CalibrationError.noDisplay
         }

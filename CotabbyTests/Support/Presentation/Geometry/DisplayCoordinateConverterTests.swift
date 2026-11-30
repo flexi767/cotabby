@@ -150,4 +150,33 @@ final class DisplayCoordinateConverterTests: XCTestCase {
 
         XCTAssertEqual(rects, [CGRect(x: 50, y: 830, width: 40, height: 20)])
     }
+
+    // MARK: - flippedGlobalRect(_:primaryDisplayHeight:)
+
+    /// Measured 2026-11-30: a 1117pt built-in display with a Sidecar iPad arranged to its left and
+    /// 34pt higher. The union of the two reaches 1189pt, and flipping about it put a caret capture
+    /// of T3 Code's composer 72pt low. Flipping about the primary display agrees with the
+    /// per-display conversion Accessibility geometry uses, on both displays.
+    func test_flippedGlobalRect_flipsAboutThePrimaryDisplayNotTheUnion() {
+        let builtIn = display(appKit: CGRect(x: 0, y: 0, width: 1728, height: 1117), scale: 2)
+        let sidecar = display(
+            appKit: CGRect(x: -1539, y: 34, width: 1539, height: 1155),
+            coreGraphics: CGRect(x: -1539, y: -72, width: 1539, height: 1155),
+            scale: 2
+        )
+        let composerLine = CGRect(x: 685, y: 158, width: 300, height: 16)
+        let captured = DisplayCoordinateConverter.flippedGlobalRect(composerLine, primaryDisplayHeight: 1117)
+        XCTAssertEqual(captured, CGRect(x: 685, y: 943, width: 300, height: 16))
+        XCTAssertEqual(
+            DisplayCoordinateConverter.appKitRect(fromCoreGraphicsRect: captured, displays: [builtIn, sidecar]),
+            composerLine
+        )
+        let onSidecar = CGRect(x: -800, y: 1100, width: 200, height: 20)
+        let sidecarCaptured = DisplayCoordinateConverter.flippedGlobalRect(onSidecar, primaryDisplayHeight: 1117)
+        XCTAssertEqual(
+            DisplayCoordinateConverter.appKitRect(fromCoreGraphicsRect: sidecarCaptured, displays: [builtIn, sidecar]),
+            onSidecar
+        )
+        XCTAssertEqual(DisplayCoordinateConverter.flippedGlobalRect(captured, primaryDisplayHeight: 1117), composerLine)
+    }
 }

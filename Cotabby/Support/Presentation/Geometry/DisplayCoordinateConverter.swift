@@ -19,6 +19,18 @@ struct DisplayGeometry: Equatable {
 /// geometry in. That keeps the math testable for external-monitor arrangements that are awkward
 /// to reproduce in CI, such as a secondary display above the primary display.
 enum DisplayCoordinateConverter {
+    /// Flips a global rect between AppKit space (bottom-left origin) and CoreGraphics /
+    /// ScreenCaptureKit space (top-left origin). Both spaces are anchored on the primary display
+    /// (the one with the menu bar, at the AppKit origin), so the flip is about the primary
+    /// display's height, never the union of all displays: a display reaching above the primary's
+    /// top raises the union's top, and flipping about it moved every capture down by the
+    /// difference. Measured 2026-11-30 with a Sidecar iPad arranged 34pt above a 1117pt built-in
+    /// display: union top 1189, every caret capture 72pt low, on T3 Code's composer toolbar
+    /// instead of its text. The flip is its own inverse.
+    static func flippedGlobalRect(_ rect: CGRect, primaryDisplayHeight: CGFloat) -> CGRect {
+        CGRect(x: rect.minX, y: primaryDisplayHeight - rect.maxY, width: rect.width, height: rect.height)
+    }
+
     static func appKitRect(
         fromCoreGraphicsRect rect: CGRect,
         displays: [DisplayGeometry]
