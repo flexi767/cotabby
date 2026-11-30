@@ -256,16 +256,32 @@ final class PixelCaretLocatorTests: XCTestCase {
     }
 
     /// The frame holds two line boxes (44 = 20 + 24) but only one line was painted: the paragraph
-    /// wrapped exactly at its end, so the caret is at the start of the blank second line.
+    /// soft-wrapped at the trailing space before the caret, so the caret is at the start of the
+    /// blank second line.
     func testBlankLastLinePutsTheCaretAtTheContentEdge() throws {
         let analysis = InkCaretAnalyzer.Measurement(
             lines: [.init(topRow: 20, bottomRow: 50, inkLeftColumn: 24, inkRightColumn: 1200)], pitchRows: nil
         )
-        let measured = try XCTUnwrap(PixelCaretLocator.measurement(from: analysis, scale: 2, region: region, request: request(pitch: 24)))
+        let measured = try XCTUnwrap(PixelCaretLocator.measurement(
+            from: analysis, scale: 2, region: region, request: request(text: "the end of the paragraph ", pitch: 24)
+        ))
         XCTAssertEqual(measured.lineCount, 2)
         XCTAssertEqual(measured.lineIndex, 1)
         XCTAssertEqual(measured.caretRect.minX, frame.minX + (24 / 2 - PixelCaretLocator.padding), accuracy: 0.01)
         XCTAssertEqual(measured.caretRect.maxY, frame.maxY - 24, accuracy: 0.01)
+    }
+
+    /// The same capture, but the text before the caret ends in a glyph, which is painted: the empty
+    /// box below is a stale frame (T3 Code reported its grown composer one line low, 2026-11-30),
+    /// and the caret ends the painted line, in that line's box, not at the start of the empty one.
+    func testAnEmptyBoxUnderTextEndingInAGlyphIsAStaleFrame() throws {
+        let analysis = InkCaretAnalyzer.Measurement(
+            lines: [.init(topRow: 20, bottomRow: 50, inkLeftColumn: 24, inkRightColumn: 1200)], pitchRows: nil
+        )
+        let measured = try XCTUnwrap(PixelCaretLocator.measurement(from: analysis, scale: 2, region: region, request: request(pitch: 24)))
+        XCTAssertEqual(measured.lineIndex, 0)
+        XCTAssertEqual(measured.caretRect.maxY, frame.maxY, accuracy: 0.01)
+        XCTAssertEqual(measured.caretRect.minX, region.minX + 600.5 + PixelCaretLocator.inkToCaretGap, accuracy: 0.01)
     }
 
     func testInkOutsideItsLineBoxIsRefused() {
