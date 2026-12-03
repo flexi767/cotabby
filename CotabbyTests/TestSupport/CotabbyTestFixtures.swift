@@ -1,6 +1,7 @@
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import XCTest
 @testable import Cotabby
 
 /// Shared constructors for tests that exercise Cotabby's pure autocomplete domain.
@@ -335,5 +336,55 @@ extension ActiveSuggestionSession {
 extension LlamaGenerationOutput {
     static func text(_ text: String) -> LlamaGenerationOutput {
         LlamaGenerationOutput(text: text, averageLogprob: nil, suppressedByLowConfidence: false)
+    }
+}
+
+/// Unique `UserDefaults` suite names for tests, removed from disk when the test bundle finishes.
+///
+/// Tests isolate their settings in a suite named after a fresh UUID. `removePersistentDomain(forName:)`
+/// empties such a suite but macOS keeps its `~/Library/Preferences/<suite>.plist`, and some fixtures
+/// never removed theirs at all, so every run left files behind: about 9,000 had piled up on one
+/// machine by 2026-11-30. Every suite name handed out here is recorded; when the bundle finishes, each
+/// domain is removed, synchronized, and its plist deleted. Only names this process created are
+/// touched, so a concurrent run in another checkout keeps its own suites.
+enum TestDefaults {
+    /// `prefix` followed by a fresh UUID, registered for clean-up at the end of the test bundle.
+    static func uniqueSuiteName(_ prefix: String) -> String {
+        let name = prefix + UUID().uuidString
+        SuiteCleaner.shared.register(name)
+        return name
+    }
+}
+
+/// Deletes the suites `TestDefaults` handed out once the whole test bundle has run.
+private final class SuiteCleaner: NSObject, XCTestObservation {
+    static let shared = SuiteCleaner()
+
+    private let lock = NSLock()
+    private var names: [String] = []
+    private var observing = false
+
+    func register(_ name: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        names.append(name)
+        if !observing {
+            observing = true
+            XCTestObservationCenter.shared.addTestObserver(self)
+        }
+    }
+
+    func testBundleDidFinish(_ testBundle: Bundle) {
+        lock.lock()
+        let created = names
+        names.removeAll()
+        lock.unlock()
+        let preferences = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Preferences", isDirectory: true)
+        for name in created {
+            UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
+            CFPreferencesAppSynchronize(name as CFString)
+            try? FileManager.default.removeItem(at: preferences.appendingPathComponent("\(name).plist"))
+        }
     }
 }

@@ -299,7 +299,7 @@ final class SuggestionSettingsModelDisabledAppsTests: XCTestCase {
     }
 
     private func makeUserDefaults() -> UserDefaults {
-        let suiteName = "SuggestionSettingsModelDisabledAppsTests-\(UUID().uuidString)"
+        let suiteName = TestDefaults.uniqueSuiteName("SuggestionSettingsModelDisabledAppsTests-")
         guard let userDefaults = UserDefaults(suiteName: suiteName) else {
             XCTFail("Expected an isolated UserDefaults suite")
             return .standard

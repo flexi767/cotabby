@@ -10,7 +10,7 @@ final class SuggestionUsageLogTests: XCTestCase {
         fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("SuggestionUsageLogTests-\(UUID().uuidString)")
             .appendingPathComponent("suggestion-usage.jsonl")
-        defaults = UserDefaults(suiteName: "SuggestionUsageLogTests.\(UUID().uuidString)")
+        defaults = UserDefaults(suiteName: TestDefaults.uniqueSuiteName("SuggestionUsageLogTests."))
     }
 
     override func tearDown() async throws {

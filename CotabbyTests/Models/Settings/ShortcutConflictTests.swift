@@ -161,7 +161,7 @@ final class ShortcutConflictTests: XCTestCase {
     // MARK: - Helpers
 
     private func makeModel() -> SuggestionSettingsModel {
-        let suiteName = "cotabby.test.shortcutConflict.\(UUID().uuidString)"
+        let suiteName = TestDefaults.uniqueSuiteName("cotabby.test.shortcutConflict.")
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         addTeardownBlock {

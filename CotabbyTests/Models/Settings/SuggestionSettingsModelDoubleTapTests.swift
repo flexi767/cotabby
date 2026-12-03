@@ -12,7 +12,7 @@ final class SuggestionSettingsModelDoubleTapTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        suiteName = "cotabby.test.settingsModelDoubleTap.\(UUID().uuidString)"
+        suiteName = TestDefaults.uniqueSuiteName("cotabby.test.settingsModelDoubleTap.")
         defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
     }
