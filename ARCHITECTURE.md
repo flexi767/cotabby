@@ -554,8 +554,12 @@ addition to unified logging:
 
 - ~/Library/Logs/Cotabby/cotabby.jsonl: structured event stream.
 - ~/Library/Logs/Cotabby/llm-io.jsonl: full prompt/completion records.
-- ~/Desktop/cotabby-ax-dump.txt: most recent Chrome focus AX tree.
-- ~/Desktop/cotabby-debug-screenshots/: retained visual-context capture/OCR pairs.
+
+Files that copy what is on screen need `-cotabby-capture-artifacts` as well, and stay in the same
+folder:
+
+- ~/Library/Logs/Cotabby/captures/cotabby-ax-dump.txt: most recent Chromium focus AX tree.
+- ~/Library/Logs/Cotabby/captures/screenshots/: retained visual-context capture/OCR pairs.
 
 Every prediction carries a request_id through coordinator, router, engine, and LLM-I/O records. Start
 with category focus for field/geometry failures, suggestion for state/acceptance failures, runtime for

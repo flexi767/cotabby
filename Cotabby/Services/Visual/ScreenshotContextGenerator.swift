@@ -177,7 +177,7 @@ final class ScreenshotContextGenerator: ScreenshotContextGenerating {
         }.value
         try Task.checkCancellation()
 
-        if CotabbyDebugOptions.isWritingDesktopCaptureArtifacts {
+        if CotabbyDebugOptions.isWritingCaptureArtifacts {
             saveDebugScreenshot(
                 screenshot.image,
                 text: extracted.text,
@@ -329,15 +329,12 @@ final class ScreenshotContextGenerator: ScreenshotContextGenerating {
     private static let maxDebugCapturesPerApp = 20
 
     private func saveDebugScreenshot(_ image: CGImage, text: String, name: String) {
-        guard let desktopURL = FileManager.default.urls(
-            for: .desktopDirectory,
-            in: .userDomainMask
-        ).first else {
+        guard let capturesURL = CotabbyDebugOptions.captureArtifactsDirectory else {
             return
         }
 
-        let appFolderURL = desktopURL
-            .appendingPathComponent("cotabby-debug-screenshots")
+        let appFolderURL = capturesURL
+            .appendingPathComponent("screenshots")
             .appendingPathComponent(name)
         try? FileManager.default.createDirectory(at: appFolderURL, withIntermediateDirectories: true)
 

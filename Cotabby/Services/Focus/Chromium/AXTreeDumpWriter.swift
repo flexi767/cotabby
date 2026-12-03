@@ -4,11 +4,11 @@ import Logging
 
 /// File overview:
 /// Renders the focused AX element plus its ancestors and children to plain text and overwrites
-/// `~/Desktop/cotabby-ax-dump.txt`. This is a developer diagnostic for triaging caret-placement and
+/// `cotabby-ax-dump.txt` in `CotabbyDebugOptions.captureArtifactsDirectory`. This is a developer diagnostic for triaging caret-placement and
 /// host-AX-publish issues (primarily Chrome contenteditables), kept out of `FocusSnapshotResolver`
 /// so that hot path stays focused on snapshot assembly rather than diagnostic disk I/O.
 ///
-/// The dump only runs on debug builds (`-cotabby-debug`), only for the configured bundle, and is
+/// The dump only runs with both debug launch arguments, only for Chromium browsers, and is
 /// debounced to one write per focused-element identity change so rapid focus/value notifications
 /// inside one field don't overwrite the file mid-inspection. Writes are best-effort.
 @MainActor
@@ -27,8 +27,8 @@ enum AXTreeDumpWriter {
         return formatter
     }()
 
-    /// Writes the AX tree dump for `focusedElement`, but only on debug builds, only for the configured
-    /// bundle (currently Chrome), and only when the focused element changed since the last dump
+    /// Writes the AX tree dump for `focusedElement`, but only when capture files were opted into, only
+    /// for Chromium browsers, and only when the focused element changed since the last dump
     /// (debounced by element identity). A no-op otherwise.
     static func dumpIfEnabled(
         focusedElement: AXUIElement,
@@ -36,14 +36,14 @@ enum AXTreeDumpWriter {
         bundleIdentifier: String,
         focusedElementIdentifier: String
     ) {
-        guard CotabbyDebugOptions.isWritingDesktopCaptureArtifacts,
+        guard CotabbyDebugOptions.isWritingCaptureArtifacts,
               bundleIdentifier == dumpAXBundleIdentifier
                 || BrowserAppDetector.isChromiumBrowser(bundleIdentifier: bundleIdentifier),
               lastDumpedElementID != focusedElementIdentifier else {
             return
         }
         lastDumpedElementID = focusedElementIdentifier
-        writeAXTreeDumpToDesktop(
+        writeAXTreeDump(
             focusedElement: focusedElement,
             app: applicationName,
             bundle: bundleIdentifier
@@ -51,12 +51,12 @@ enum AXTreeDumpWriter {
     }
 
     /// Renders the focused element plus its ancestors and children to plain text and overwrites
-    /// `~/Desktop/cotabby-ax-dump.txt`. The file is overwritten so the user (or an AI debugger)
+    /// `cotabby-ax-dump.txt` in the captures folder. The file is overwritten so the user (or an AI debugger)
     /// always inspects the latest snapshot at a stable path.
     ///
     /// Writes are best-effort: a failed disk write is logged through `CotabbyLogger.focus` and
     /// does not propagate, since AX dumping is purely diagnostic.
-    private static func writeAXTreeDumpToDesktop(focusedElement: AXUIElement, app: String, bundle: String) {
+    private static func writeAXTreeDump(focusedElement: AXUIElement, app: String, bundle: String) {
         let timestamp = Self.dumpTimestampFormatter.string(from: Date())
         var out = "========== AX TREE DUMP ==========\n"
         out += "Timestamp: \(timestamp)\n"
@@ -104,13 +104,13 @@ enum AXTreeDumpWriter {
 
         out += "========== END DUMP ==========\n"
 
-        guard let desktopURL = FileManager.default
-            .urls(for: .desktopDirectory, in: .userDomainMask).first else {
-            CotabbyLogger.focus.error("AX dump skipped: no Desktop directory available")
+        guard let folderURL = CotabbyDebugOptions.captureArtifactsDirectory else {
+            CotabbyLogger.focus.error("AX dump skipped: no Library directory available")
             return
         }
-        let targetURL = desktopURL.appendingPathComponent("cotabby-ax-dump.txt", isDirectory: false)
+        let targetURL = folderURL.appendingPathComponent("cotabby-ax-dump.txt", isDirectory: false)
         do {
+            try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
             try out.write(to: targetURL, atomically: true, encoding: .utf8)
             CotabbyLogger.focus.debug(
                 "Wrote AX dump",

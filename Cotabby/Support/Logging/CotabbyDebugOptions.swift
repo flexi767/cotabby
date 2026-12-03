@@ -5,8 +5,8 @@ import os
 /// File overview:
 /// Centralizes Cotabby's developer-only runtime switches.
 ///
-/// Passing `-cotabby-debug` opts into local logs and screenshot/OCR captures. On-screen overlays
-/// have a separate, default-off setting so a development session can keep logging quietly.
+/// Passing `-cotabby-debug` opts into local logs; screen captures need a second argument
+/// (`captureArtifactsLaunchArgument`). On-screen overlays have a separate, default-off setting so a development session can keep logging quietly.
 nonisolated enum CotabbyDebugOptions {
     static let launchArgument = "-cotabby-debug"
 
@@ -24,15 +24,36 @@ nonisolated enum CotabbyDebugOptions {
         ProcessInfo.processInfo.arguments.contains(launchArgument)
     }
 
-    /// Whether this process may write capture artifacts into `~/Desktop` (the screenshot/OCR dumps
-    /// and the Chromium AX tree dump). `-cotabby-debug` alone is not enough: the scheme's test
-    /// action runs with `shouldUseLaunchSchemeArgsEnv = YES`, so it inherits that argument and a
-    /// plain `xcodebuild test` began writing synthetic capture files into the user's Desktop
-    /// folder. Worse, on a bundle path macOS holds no Desktop consent for — a fresh worktree's test
-    /// host — the first directory enumeration blocks on the consent gate with no visible prompt,
-    /// which wedged a test run for 26 minutes at 0% CPU. Logging and the file sinks are unaffected.
-    static var isWritingDesktopCaptureArtifacts: Bool {
-        isEnabled && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+    /// Second opt-in, next to `-cotabby-debug`, for files that copy what is on screen: the
+    /// screenshot/OCR captures and the Chromium AX tree dump, which hold whole pages and their
+    /// fields. The development schemes pass `-cotabby-debug` on every run, so it alone must not
+    /// collect them.
+    static let captureArtifactsLaunchArgument = "-cotabby-capture-artifacts"
+
+    /// Whether this process may write those capture files (into `captureArtifactsDirectory`).
+    static var isWritingCaptureArtifacts: Bool {
+        writesCaptureArtifacts(
+            arguments: ProcessInfo.processInfo.arguments,
+            environment: ProcessInfo.processInfo.environment
+        )
+    }
+
+    /// Both launch arguments, and never under XCTest: the scheme's test action inherits the run
+    /// action's arguments, and a test run must not leave synthetic captures among real ones.
+    static func writesCaptureArtifacts(arguments: [String], environment: [String: String]) -> Bool {
+        arguments.contains(launchArgument)
+            && arguments.contains(captureArtifactsLaunchArgument)
+            && environment["XCTestConfigurationFilePath"] == nil
+    }
+
+    /// `~/Library/Logs/<app>/captures`, beside the JSONL logs, so one folder holds everything debug
+    /// mode keeps. Never the Desktop, which cloud sync and screen sharing expose.
+    static var captureArtifactsDirectory: URL? {
+        guard let libraryURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let bundleName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? "Cotabby"
+        return libraryURL.appendingPathComponent("Logs/\(bundleName)/captures", isDirectory: true)
     }
 
     /// The swift-log floor applied to the always-on `OSLogHandler` and the debug-only file sinks.

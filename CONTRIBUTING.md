@@ -303,8 +303,8 @@ developer-only diagnostics:
   polling events, and visual-context pipeline status.
 - **Suggestion debug logger**: color-coded console output for each generation cycle: prompt sent,
   raw model response, and normalized output.
-- **Screenshot capture**: saves OCR debug screenshots to disk when the visual-context pipeline
-  runs.
+- **Screen captures** (only when `-cotabby-capture-artifacts` is passed as well): saves OCR debug
+  screenshots and the Chromium AX tree dump under `~/Library/Logs/Cotabby/captures/`.
 
 To disable it, uncheck `-cotabby-debug` in the scheme's Run → Arguments tab.
 

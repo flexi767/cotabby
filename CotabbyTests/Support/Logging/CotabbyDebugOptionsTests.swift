@@ -37,12 +37,27 @@ final class CotabbyDebugOptionsTests: XCTestCase {
 
     // MARK: - Debug gate
 
-    /// This suite really does run with `-cotabby-debug`: the scheme's test action inherits the run
-    /// action's arguments. Capture artifacts must still never reach the user's Desktop folder from a
-    /// test run — both because they are clutter and because the consent gate on an unapproved bundle
-    /// path blocks the first enumeration and hangs the whole run.
-    func test_desktopCaptureArtifactsAreNeverWrittenUnderXCTest() {
-        XCTAssertFalse(CotabbyDebugOptions.isWritingDesktopCaptureArtifacts)
+    func test_captureArtifactsNeedTheirOwnArgumentOnTopOfDebug() {
+        let debug = CotabbyDebugOptions.launchArgument
+        let captures = CotabbyDebugOptions.captureArtifactsLaunchArgument
+        XCTAssertFalse(CotabbyDebugOptions.writesCaptureArtifacts(arguments: [debug], environment: [:]))
+        XCTAssertFalse(CotabbyDebugOptions.writesCaptureArtifacts(arguments: [captures], environment: [:]))
+        XCTAssertTrue(CotabbyDebugOptions.writesCaptureArtifacts(arguments: [debug, captures], environment: [:]))
+    }
+
+    /// The scheme's test action inherits the run action's arguments, so the environment decides.
+    func test_captureArtifactsAreNeverWrittenUnderXCTest() {
+        XCTAssertFalse(CotabbyDebugOptions.writesCaptureArtifacts(
+            arguments: [CotabbyDebugOptions.launchArgument, CotabbyDebugOptions.captureArtifactsLaunchArgument],
+            environment: ["XCTestConfigurationFilePath": "/tmp/session.xctestconfiguration"]
+        ))
+        XCTAssertFalse(CotabbyDebugOptions.isWritingCaptureArtifacts)
+    }
+
+    func test_captureArtifactsStayInTheLogFolder() throws {
+        let path = try XCTUnwrap(CotabbyDebugOptions.captureArtifactsDirectory).path
+        XCTAssertTrue(path.contains("/Library/Logs/"), path)
+        XCTAssertTrue(path.hasSuffix("/captures"), path)
     }
 
     // MARK: - Verbosity floor precedence

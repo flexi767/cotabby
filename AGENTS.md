@@ -269,8 +269,11 @@ Console.app stream.
 - `~/Library/Logs/Cotabby/llm-io.jsonl` — full LLM prompts and completions, one record per
   generation. Shares `request_id` with the main log so a single suggestion can be joined across
   files.
-- `~/Desktop/cotabby-ax-dump.txt` — most recent Chrome AX tree snapshot. Overwritten on each
-  Chrome focus change (debounced by focused-element identity).
+- `~/Library/Logs/Cotabby/captures/cotabby-ax-dump.txt` — most recent Chromium AX tree snapshot.
+  Overwritten on each focus change (debounced by focused-element identity). It holds page text, so
+  it is written only when `-cotabby-capture-artifacts` is passed too.
+- `~/Library/Logs/Cotabby/captures/screenshots/` — visual-context capture and OCR pairs, behind the
+  same second argument.
 - Rotated previous logs: `*.jsonl.1` (one-step rotation when a file exceeds 10 MB).
 - `~/Library/Logs/<app>/strips/` — every calibration strip the overlay captured, as PNG plus a JSON
   sidecar (caret column, size, line text), written only while
@@ -309,7 +312,7 @@ jq 'select(.category == "runtime")' ~/Library/Logs/Cotabby/cotabby.jsonl
   acceptance
 - Model won't load / decode fails → `runtime` + `models`
 - Permission dialog loop → `app` (permission state transitions)
-- Chrome-specific weirdness → start with `~/Desktop/cotabby-ax-dump.txt`, then `focus`
+- Chrome-specific weirdness → start with the AX dump (`captures/cotabby-ax-dump.txt`), then `focus`
 - Wrong backend chosen → `suggestion` router selection log (`engine`, `fallback_engine`)
 
 **Console.app fallback** (when `-cotabby-debug` wasn't set):
