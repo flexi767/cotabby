@@ -2,89 +2,39 @@ import Foundation
 import XCTest
 @testable import Cotabby
 
-/// Tests for the llama half of prewarm-on-focus: a focus change used to leave the llama engine's
-/// `prewarm` as the protocol no-op while the focus reset destroyed the native sequence, so the
-/// first suggestion in every field paid the full cold prompt decode. These pin the new contract:
-/// prewarm prefills through the runtime and primes the reuse hint only when the prefill succeeded.
+/// Tests for the llama half of prewarm-on-focus. A focus change destroys the native sequence, so
+/// without a prefill the first suggestion in every field pays the full cold prompt decode. These
+/// pin the contract: prewarm prefills through the runtime, and a failed prefill is swallowed.
 @MainActor
 final class LlamaSuggestionEnginePrewarmTests: XCTestCase {
 
-    func test_prewarm_prefillsAndPrimesTheReuseHint() async throws {
-        let runtime = RecordingPrewarmRuntime()
+    func test_prewarm_prefillsTheFocusedFieldsPrompt() async {
+        let runtime = FakeLlamaRuntime()
         let engine = LlamaSuggestionEngine(runtimeManager: runtime)
-        let request = makeRequest(prompt: "hello wor")
 
-        await engine.prewarm(for: request)
+        await engine.prewarm(for: makeRequest(prompt: "hello wor"))
 
-        XCTAssertEqual(runtime.prefillPrompts, ["hello wor"])
-
-        _ = try await engine.generateSuggestion(for: request)
-        XCTAssertEqual(
-            runtime.generateCachedPrefixBytes,
-            ["hello wor".utf8.count],
-            "A successful prefill should let the next identical-context request advertise full reuse."
-        )
+        XCTAssertEqual(runtime.prefillCalls.map(\.prompt), ["hello wor"])
     }
 
-    func test_failedPrewarm_leavesReuseHintCold() async throws {
-        let runtime = RecordingPrewarmRuntime()
+    func test_failedPrewarm_isSwallowedAndTheNextGenerationStillRuns() async throws {
+        let runtime = FakeLlamaRuntime()
         runtime.prefillError = LlamaRuntimeError.unavailable("not loaded")
         let engine = LlamaSuggestionEngine(runtimeManager: runtime)
         let request = makeRequest(prompt: "hello wor")
 
         await engine.prewarm(for: request)
+        let result = try await engine.generateSuggestion(for: request)
 
-        _ = try await engine.generateSuggestion(for: request)
-        XCTAssertEqual(
-            runtime.generateCachedPrefixBytes,
-            [nil],
-            "A failed prefill must not advertise reuse the native cache cannot back."
-        )
-    }
-
-    func test_resetClearsThePrimedHint() async throws {
-        let runtime = RecordingPrewarmRuntime()
-        let engine = LlamaSuggestionEngine(runtimeManager: runtime)
-        let request = makeRequest(prompt: "hello wor")
-
-        await engine.prewarm(for: request)
-        await engine.resetCachedGenerationContext()
-
-        _ = try await engine.generateSuggestion(for: request)
-        XCTAssertEqual(runtime.generateCachedPrefixBytes, [nil])
+        XCTAssertEqual(runtime.prefillCalls, [])
+        XCTAssertEqual(runtime.generateCalls.map(\.prompt), ["hello wor"])
+        XCTAssertEqual(result.rawText, " ok")
+        XCTAssertEqual(runtime.resetCount, 0, "A missed warmup is not a runtime failure and must not drop the cache")
     }
 
     // MARK: - Helpers
 
     private func makeRequest(prompt: String) -> SuggestionRequest {
         CotabbyTestFixtures.suggestionRequest(prefixText: prompt, prompt: prompt)
-    }
-}
-
-/// Records prefill calls and the reuse hints later generations advertise, so the prewarm contract
-/// can be exercised without loading a real model.
-@MainActor
-private final class RecordingPrewarmRuntime: LlamaRuntimeGenerating {
-    var prefillError: Error?
-    var generateResult: Result<LlamaGenerationOutput, Error> = .success(.text("ok"))
-    private(set) var prefillPrompts: [String] = []
-    private(set) var generateCachedPrefixBytes: [Int?] = []
-
-    func generate(
-        prompt: String,
-        cachedPrefixBytes: Int?,
-        options: LlamaGenerationOptions
-    ) async throws -> LlamaGenerationOutput {
-        generateCachedPrefixBytes.append(cachedPrefixBytes)
-        return try generateResult.get()
-    }
-
-    func resetPromptCache() {}
-
-    func prefill(prompt: String, cachedPrefixBytes: Int?, options: LlamaGenerationOptions) async throws {
-        if let prefillError {
-            throw prefillError
-        }
-        prefillPrompts.append(prompt)
     }
 }

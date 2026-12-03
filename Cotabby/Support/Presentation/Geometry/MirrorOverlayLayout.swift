@@ -30,14 +30,15 @@ struct MirrorOverlayLayout: Equatable {
     /// when there is nothing to highlight) so the renderer can split safely on its length.
     let highlightedPrefix: String
 
-    /// Reading direction for the host text. The card lays out left-to-right even in RTL hosts so the
-    /// "[hint] [Tab]" pattern stays readable; the field is repeated as `isRightToLeft` for callers
-    /// that need to flip secondary chrome (Phase 3 prefix hint will use this).
+    /// Reading direction of the host text. `MirrorOverlayView` flips its layout direction from it,
+    /// so the keycap lands on the leading side of the suggestion the way an RTL reader expects.
     let isRightToLeft: Bool
 
-    /// Which trigger surfaced this presentation. Plumbed through purely for diagnostics so the
-    /// debug overlay can show why mirror mode is up.
-    let reason: CompletionRenderMode.MirrorReason
+    /// The user's bold/italic suggestion style (Settings → Appearance). Carried here, rather than
+    /// passed to the view separately, because the card's width is measured in the styled face: a
+    /// bold suggestion measured as regular would be cut short by the trailing ellipsis.
+    let isBold: Bool
+    let isItalic: Bool
 
     private enum Metrics {
         /// Fixed font size for the suggestion in the card. Sized for legibility at typical viewing
@@ -83,6 +84,9 @@ struct MirrorOverlayLayout: Equatable {
         showsAcceptanceHint: Bool,
         autoAcceptTrailingPunctuation: Bool = true,
         sizeMultiplier: CGFloat = 1,
+        hostFontSize: CGFloat? = nil,
+        isBold: Bool = false,
+        isItalic: Bool = false,
         reason: CompletionRenderMode.MirrorReason
     ) -> MirrorOverlayLayout {
         let normalizedSuggestion = normalizedDisplayText(suggestion)
@@ -94,8 +98,14 @@ struct MirrorOverlayLayout: Equatable {
         // "Ghost Text Size" knob still scales it so suggestions stay one consistent size across both
         // display modes. The shared legibility floor guards a low multiplier; the keycap pill keeps
         // its own fixed size, so its width reservation below is intentionally left unscaled.
-        let scaledFontSize = max(Metrics.absoluteMinimumFontSize, Metrics.fontSize * sizeMultiplier)
-        let measuredTextWidth = measuredWidth(of: normalizedSuggestion, fontSize: scaledFontSize)
+        // With Match Original Text Size on, the host's reported size replaces the fixed one (the
+        // caret height is what is untrustworthy here, not a size the host states outright).
+        let baseFontSize = hostFontSize.flatMap { $0 > 0 && $0.isFinite ? $0 : nil } ?? Metrics.fontSize
+        let scaledFontSize = max(Metrics.absoluteMinimumFontSize, baseFontSize * sizeMultiplier)
+        let measuredTextWidth = measuredWidth(
+            of: normalizedSuggestion, highlightedPrefix: highlightedPrefix,
+            fontSize: scaledFontSize, isBold: isBold, isItalic: isItalic
+        )
         let keycapReservation = showsAcceptanceHint ? Metrics.keycapReservation : 0
 
         // Reserve the keycap on top of the measured text width so the panel follows the actual
@@ -106,7 +116,12 @@ struct MirrorOverlayLayout: Equatable {
         let cardWidth = contentWidth + (Metrics.horizontalPadding * 2)
         let cardHeight = ceil(scaledFontSize * 1.6) + (Metrics.verticalPadding * 2)
 
-        let anchorTopY = computeAnchorTopY(geometry: geometry, reason: reason)
+        // An uncalibrated line is the one anchor no reason may trust: the popup reason only says why
+        // the card is up ("Always Popup" shows it for a layout-estimated caret too), not how good
+        // the caret is. Below the field the card cannot cover the text the guessed line may sit on.
+        let fieldToStayOutsideOf = uncalibratedEstimateField(geometry: geometry, reason: reason)
+        let anchorTopY = fieldToStayOutsideOf.map { $0.minY - Metrics.anchorGap }
+            ?? computeAnchorTopY(geometry: geometry)
         var originX = computeAnchorOriginX(geometry: geometry, cardWidth: cardWidth)
         // Card sits BELOW the field/caret. AppKit screen coordinates are bottom-up, so subtracting
         // the card height from the anchor's bottom edge places the card just under the anchor line.
@@ -123,10 +138,12 @@ struct MirrorOverlayLayout: Equatable {
 
         let minY = visibleFrame.minY + Metrics.screenMargin
         let maxY = visibleFrame.maxY - Metrics.screenMargin - cardHeight
-        if maxY >= minY {
-            originY = min(max(originY, minY), maxY)
-        } else {
+        if maxY < minY {
             originY = minY
+        } else if let field = fieldToStayOutsideOf {
+            originY = originYOutside(field: field, cardHeight: cardHeight, minY: minY, maxY: maxY)
+        } else {
+            originY = min(max(originY, minY), maxY)
         }
 
         let panelFrame = CGRect(
@@ -142,79 +159,84 @@ struct MirrorOverlayLayout: Equatable {
             suggestionText: normalizedSuggestion,
             highlightedPrefix: highlightedPrefix,
             isRightToLeft: geometry.isRightToLeft,
-            reason: reason
+            isBold: isBold,
+            isItalic: isItalic
         )
     }
 
     /// The Y coordinate the card sits *under*. In AppKit's bottom-up coordinate system this is the
     /// bottom edge of the anchor minus the gap.
     ///
-    /// The anchor choice depends on *why* mirror mode is active:
-    ///
-    /// - `.caretGeometryEstimated` means the host did not expose a caret precise enough for inline
-    ///   glyphs. Its vertical line box is still useful: AXFrame-only single-line estimates center it
-    ///   inside the field, while multiline/full-frame estimates share the field's bottom edge.
-    /// - `.userPreference`, `.perAppOverride`, and `.caretMidLine` all mean the caret geometry is
-    ///   trustworthy (`.exact` or `.derived`); the card is up because the user pinned popup mode or
-    ///   the caret is mid-line. Anchoring to the field rect would waste the precise caret signal and
-    ///   land the card far below where the eye is, so we anchor to the caret rect instead, with the
-    ///   input field as a safety net only for the degenerate case where the caret rect is empty.
-    private static func computeAnchorTopY(
-        geometry: SuggestionOverlayGeometry,
-        reason: CompletionRenderMode.MirrorReason
-    ) -> CGFloat {
-        switch reason {
-        case .caretGeometryEstimated:
-            // `AXTextGeometryResolver.estimatedCaretRect` gives single-line fields a centered line
-            // box instead of the full control height. Anchoring to that rect removes the extra
-            // chrome padding that previously dropped omnibox popups by roughly one text row. For
-            // multiline or unrefined AXFrame fallbacks, caret.minY equals inputFrame.minY, so this
-            // preserves the old conservative field-bottom placement.
-            if hasCaretLine(geometry.caretRect) {
-                return geometry.caretRect.minY - Metrics.anchorGap
-            }
-            if let inputFrame = geometry.inputFrameRect?.standardized, !inputFrame.isEmpty {
-                return inputFrame.minY - Metrics.anchorGap
-            }
-            return geometry.caretRect.minY - Metrics.anchorGap
-
-        case .caretLayoutEstimated:
-            // The hidden-TextKit repair located the caret, so anchor to that estimated caret rect
-            // rather than the whole field — the popup should track the cursor, not float below the
-            // document. Keep the same tight visual gap used for trusted caret geometry: the caret
-            // rect already describes the full line box, so another line-height offset would create
-            // an unnecessary blank row between the typed line and the card.
-            if hasCaretLine(geometry.caretRect) {
-                return geometry.caretRect.minY - Metrics.anchorGap
-            }
-            if let inputFrame = geometry.inputFrameRect?.standardized, !inputFrame.isEmpty {
-                return inputFrame.minY - Metrics.anchorGap
-            }
-            return geometry.caretRect.minY - Metrics.anchorGap
-
-        case .userPreference, .perAppOverride, .caretMidLine, .inlineLayoutUnavailable:
-            // Caret geometry is trustworthy in these cases. Sit just under the caret line so the
-            // popup tracks the cursor like the inline ghost does, instead of floating below the
-            // entire field.
-            if hasCaretLine(geometry.caretRect) {
-                return geometry.caretRect.minY - Metrics.anchorGap
-            }
-            if let inputFrame = geometry.inputFrameRect?.standardized, !inputFrame.isEmpty {
-                return inputFrame.minY - Metrics.anchorGap
-            }
-            return geometry.caretRect.minY - Metrics.anchorGap
-        }
+    /// The anchor is the caret's line whatever put the card up. Where the caret is trustworthy (the
+    /// user pinned the card, or the caret is mid-line) the card tracks the cursor like the inline
+    /// ghost does, instead of floating below the whole field. Where it is an estimate, its line box
+    /// is still the best anchor: `AXTextGeometryResolver.estimatedCaretRect` centers a single-line
+    /// field's box in the field chrome, which keeps an omnibox card from dropping a text row too
+    /// low, and gives multiline or full-frame fallbacks a box whose bottom is the field's own, so
+    /// they keep the conservative field-bottom placement. The caret rect already describes the full
+    /// line box, so no further line-height offset is added. An uncalibrated estimate never reaches
+    /// here: `uncalibratedEstimateField` anchors it under the field instead.
+    private static func computeAnchorTopY(geometry: SuggestionOverlayGeometry) -> CGFloat {
+        anchorRect(for: geometry).minY - Metrics.anchorGap
     }
 
-    /// Whether the caret rect describes a line to sit under. A caret has height and, from most
-    /// hosts, no width: Chromium's text-marker carets and many AppKit insertion points are zero
-    /// points wide, and `CGRect.isEmpty` calls any rect with a zero side empty. Read that way, every
-    /// mid-line card in Gmail's compose body was anchored under the whole body instead of the
-    /// caret, 440pt below it at the bottom of the screen (measured 2026-09-11, 13 presentations).
-    /// Only a caret with no height (the all-zero rect some hosts publish right after focus) is none.
-    static func hasCaretLine(_ caretRect: CGRect) -> Bool {
-        !caretRect.isNull && caretRect.height > 0
-            && caretRect.minX.isFinite && caretRect.minY.isFinite && caretRect.height.isFinite
+    /// The caret's line when it has one (see `CGRect.describesCaretLine`), else the field, else the
+    /// caret rect as published: with no field frame either, it is the only position there is.
+    private static func anchorRect(for geometry: SuggestionOverlayGeometry) -> CGRect {
+        if geometry.caretRect.describesCaretLine {
+            return geometry.caretRect
+        }
+        if let inputFrame = geometry.inputFrameRect?.standardized, !inputFrame.isEmpty {
+            return inputFrame
+        }
+        return geometry.caretRect
+    }
+
+    /// The field the card must stay outside of, when the caret is a layout estimate whose line Y
+    /// was never measured. That Y is the estimator's default inset, and the host's real line can
+    /// sit below it: a Claude desktop textarea with 20pt of padding drew its text 12pt under the
+    /// guess, and a card under the guess covered that text. Outside the field the card cannot
+    /// cover any of it, and it keeps the caret's x.
+    ///
+    /// Gated on the caret being a layout estimate (the quality, or the reason that reports it)
+    /// rather than on the reason alone, because `.alwaysMirror` reports `.userPreference` whatever
+    /// the caret quality. Trusted carets measured their own line and
+    /// never qualify. Nil without a usable field frame: then the caret line is the only anchor.
+    private static func uncalibratedEstimateField(
+        geometry: SuggestionOverlayGeometry,
+        reason: CompletionRenderMode.MirrorReason
+    ) -> CGRect? {
+        guard geometry.isCaretLineVerticallyUncalibrated,
+              geometry.caretQuality == .layoutEstimated || reason == .caretLayoutEstimated,
+              let inputFrame = geometry.inputFrameRect?.standardized, !inputFrame.isEmpty else {
+            return nil
+        }
+        return inputFrame
+    }
+
+    /// Clamps the card onto the screen without moving it back over `field`. The plain clamp would
+    /// lift a below-the-field card into a field that ends near the screen's bottom, right over the
+    /// text it was moved off, so the card goes above the field when below does not fit. When
+    /// neither side fits (a field nearly as tall as the screen), some overlap is unavoidable, and
+    /// the card is pinned to the side that covers less of the field; below wins a tie, matching
+    /// where the card sits whenever it fits.
+    private static func originYOutside(
+        field: CGRect,
+        cardHeight: CGFloat,
+        minY: CGFloat,
+        maxY: CGFloat
+    ) -> CGFloat {
+        let below = field.minY - Metrics.anchorGap - cardHeight
+        if below >= minY {
+            return min(below, maxY)
+        }
+        let above = field.maxY + Metrics.anchorGap
+        if above <= maxY {
+            return max(above, minY)
+        }
+        let overlapPinnedBelow = (minY + cardHeight) - field.minY
+        let overlapPinnedAbove = field.maxY - maxY
+        return overlapPinnedBelow <= overlapPinnedAbove ? minY : maxY
     }
 
     /// Places the card so the suggestion's first letter sits under the insertion point, the card
@@ -228,12 +250,8 @@ struct MirrorOverlayLayout: Equatable {
         geometry: SuggestionOverlayGeometry,
         cardWidth: CGFloat
     ) -> CGFloat {
-        if hasCaretLine(geometry.caretRect) {
-            return geometry.isRightToLeft
-                ? geometry.caretRect.minX + Metrics.horizontalPadding - cardWidth
-                : geometry.caretRect.minX - Metrics.horizontalPadding
-        }
-        if let inputFrame = geometry.inputFrameRect?.standardized, !inputFrame.isEmpty {
+        if !geometry.caretRect.describesCaretLine,
+           let inputFrame = geometry.inputFrameRect?.standardized, !inputFrame.isEmpty {
             return inputFrame.midX - (cardWidth / 2)
         }
         return geometry.isRightToLeft
@@ -265,10 +283,23 @@ struct MirrorOverlayLayout: Equatable {
         return collapsed
     }
 
-    private static func measuredWidth(of text: String, fontSize: CGFloat) -> CGFloat {
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: fontSize)
-        ]
-        return (text as NSString).size(withAttributes: attributes).width
+    /// Width of the card's text drawn the way `MirrorOverlayView` draws it: the system face with the
+    /// user's bold and italic, and the highlighted next-accept prefix a weight heavier (semibold, or
+    /// heavy when the suggestion is bold). Measuring the prefix at the base weight under-reserved the
+    /// card and truncated the end of the suggestion near its width limit.
+    static func measuredWidth(
+        of text: String, highlightedPrefix: String, fontSize: CGFloat, isBold: Bool, isItalic: Bool
+    ) -> CGFloat {
+        let base = GhostFontStyler.styled(NSFont.systemFont(ofSize: fontSize), bold: isBold, italic: isItalic)
+        let highlight = GhostFontStyler.styled(
+            NSFont.systemFont(ofSize: fontSize, weight: isBold ? .heavy : .semibold), bold: false, italic: isItalic
+        )
+        let measured = NSMutableAttributedString(string: text, attributes: [.font: base])
+        if !highlightedPrefix.isEmpty, text.hasPrefix(highlightedPrefix) {
+            measured.addAttribute(
+                .font, value: highlight, range: NSRange(location: 0, length: (highlightedPrefix as NSString).length)
+            )
+        }
+        return measured.size().width
     }
 }

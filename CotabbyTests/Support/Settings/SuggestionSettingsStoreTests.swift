@@ -17,7 +17,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     // startup, which can crash the native runtime. Yielding cooperatively avoids that.
 
     func test_predictAheadPreservesDefaultUserChoiceAndReset() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         let store = SuggestionSettingsStore(userDefaults: defaults)
         XCTAssertTrue(store.load(configuration: .standard).predictAheadWhileTyping)
         XCTAssertEqual(defaults.object(forKey: "cotabbyPredictAheadWhileTyping") as? Bool, true)
@@ -30,10 +30,45 @@ final class SuggestionSettingsStoreTests: XCTestCase {
         XCTAssertEqual(defaults.object(forKey: "cotabbyPredictAheadWhileTyping") as? Bool, true)
     }
 
+    /// Bold and italic suggestions are opt-in: a fresh install draws plain ghost text, each choice
+    /// persists on its own key, and a reset returns both to plain.
+    func test_ghostTextStyle_defaultsPlainPersistsAndResets() async {
+        let defaults = IsolatedUserDefaults.make()
+        let store = SuggestionSettingsStore(userDefaults: defaults)
+        let fresh = store.load(configuration: .standard)
+        XCTAssertFalse(fresh.isGhostTextBold)
+        XCTAssertFalse(fresh.isGhostTextItalic)
+
+        store.saveGhostTextBold(true)
+        store.saveGhostTextItalic(true)
+        let saved = store.load(configuration: .standard)
+        XCTAssertTrue(saved.isGhostTextBold)
+        XCTAssertTrue(saved.isGhostTextItalic)
+        XCTAssertEqual(defaults.object(forKey: "cotabbyGhostTextBold") as? Bool, true)
+        XCTAssertEqual(defaults.object(forKey: "cotabbyGhostTextItalic") as? Bool, true)
+
+        let reset = store.resetToDefaults(configuration: .standard)
+        XCTAssertFalse(reset.isGhostTextBold)
+        XCTAssertFalse(reset.isGhostTextItalic)
+    }
+
+    func test_tabLeavesSingleLineFields_defaultsOffPersistsChoiceAndResets() async {
+        let defaults = IsolatedUserDefaults.make()
+        let store = SuggestionSettingsStore(userDefaults: defaults)
+        XCTAssertFalse(store.load(configuration: .standard).tabLeavesSingleLineFields)
+
+        store.saveTabLeavesSingleLineFields(true)
+        XCTAssertTrue(store.load(configuration: .standard).tabLeavesSingleLineFields)
+        XCTAssertEqual(defaults.object(forKey: "cotabbyTabLeavesSingleLineFields") as? Bool, true)
+
+        XCTAssertFalse(store.resetToDefaults(configuration: .standard).tabLeavesSingleLineFields)
+        XCTAssertNotEqual(defaults.object(forKey: "cotabbyTabLeavesSingleLineFields") as? Bool, true)
+    }
+
     // MARK: - Suggestion timing
 
     func test_suggestWithinWords_preservesDefaultUserChoiceAndReset() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         let store = SuggestionSettingsStore(userDefaults: defaults)
 
         XCTAssertTrue(store.load(configuration: .standard).suggestWithinWords)
@@ -48,7 +83,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_showFollowingWords_preservesDefaultUserChoiceAndReset() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         let store = SuggestionSettingsStore(userDefaults: defaults)
 
         XCTAssertTrue(store.load(configuration: .standard).showFollowingWords)
@@ -65,7 +100,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     // MARK: - Word-count preset migration (#475)
 
     func test_load_migratesRetiredShortPresetToFourToSeven() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         defaults.set("3-7", forKey: "cotabbySelectedWordCountPreset")
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
@@ -76,7 +111,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     // MARK: - Indicator mode vs legacy bool
 
     func test_load_prefersIndicatorModeOverLegacyBool() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         // Conflicting values: the newer mode key says hidden, the legacy bool says shown. The mode
         // key must win so users who toggled the indicator off in a newer build keep it off.
         defaults.set(ActivationIndicatorMode.hidden.rawValue, forKey: "cotabbySelectedIndicatorMode")
@@ -88,7 +123,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_fallsBackToLegacyBoolWhenModeAbsent() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         defaults.set(false, forKey: "cotabbyShowCaretIndicator")
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
@@ -97,7 +132,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_writesBothIndicatorKeysBack() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
 
         _ = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
 
@@ -110,7 +145,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     // MARK: - Debounce / focus-poll capping
 
     func test_load_capsPersistedDebounceAtShippedDefault() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         defaults.set(999, forKey: "cotabbyDebounceMilliseconds")
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
@@ -121,7 +156,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_capsPersistedFocusPollAtShippedDefault() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         defaults.set(999, forKey: "cotabbyFocusPollIntervalMilliseconds")
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
@@ -134,7 +169,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
 
     func test_load_mapsPreviousFocusPollDefaultsToTheShippedDefault() async {
         for previous in [80, 50] {
-            let defaults = makeIsolatedDefaults()
+            let defaults = IsolatedUserDefaults.make()
             defaults.set(previous, forKey: "cotabbyFocusPollIntervalMilliseconds")
 
             let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
@@ -150,7 +185,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     /// Below the shipped default, persisted timings are honored down to a 10 ms floor so a corrupt
     /// value cannot turn debounce or focus polling into a busy loop.
     func test_load_floorsPersistedDebounceAndFocusPollAtTenMilliseconds() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         defaults.set(1, forKey: "cotabbyDebounceMilliseconds")
         defaults.set(-5, forKey: "cotabbyFocusPollIntervalMilliseconds")
 
@@ -163,29 +198,75 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     // MARK: - Keybinding defaults
 
     func test_load_acceptanceKeyModifiersAbsentDefaultsToEmpty() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
 
         // Absence means a pre-modifier-support install: the bare-key binding must keep working.
-        XCTAssertTrue(data.acceptanceKeyModifiers.isEmpty)
-        XCTAssertEqual(data.acceptanceKeyCode, SuggestionSettingsStore.defaultAcceptanceKeyCode)
+        XCTAssertTrue(data.shortcuts.acceptance.modifiers.isEmpty)
+        XCTAssertEqual(data.shortcuts.acceptance.keyCode, SuggestionSettingsStore.defaultAcceptanceKeyCode)
     }
 
     func test_load_globalToggleAbsentDefaultsToDisabledSentinel() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
 
         // The global-toggle hotkey is opt-in; an absent entry must NOT bind a real key.
-        XCTAssertEqual(data.globalToggleKeyCode, SuggestionSettingsStore.disabledKeyCode)
-        XCTAssertEqual(data.globalToggleKeyLabel, SuggestionSettingsStore.disabledKeyLabel)
+        XCTAssertEqual(data.shortcuts.globalToggle, .unbound)
+    }
+
+    func test_load_absentFullAcceptanceKeysDecodeAsTheFactoryKey() async {
+        let defaults = IsolatedUserDefaults.make()
+
+        let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
+
+        XCTAssertEqual(data.shortcuts.fullAcceptance, .key(.defaultAcceptEntireSuggestion))
+    }
+
+    /// The slot is one enum in memory but the same four keys earlier builds wrote. Load must decode
+    /// every combination they could write, and its write-back must leave those keys as it found them.
+    func test_load_decodesEachPersistedFullAcceptanceSlotAndWritesItBackUnchanged() async {
+        struct PersistedSlot {
+            let keyCode: Int
+            let modifiers: Int
+            let label: String
+            let doubleTap: Bool
+            let expected: FullAcceptanceShortcut
+        }
+        let slots = [
+            PersistedSlot(
+                keyCode: 48,
+                modifiers: Int(ShortcutModifierMask.option.rawValue),
+                label: "⌥ Tab",
+                doubleTap: false,
+                expected: .key(SuggestionShortcutBindingSettings(keyCode: 48, modifiers: [.option], label: "⌥ Tab"))
+            ),
+            PersistedSlot(keyCode: 65_535, modifiers: 0, label: "None", doubleTap: true, expected: .doubleTapOfAcceptWord),
+            PersistedSlot(keyCode: 65_535, modifiers: 0, label: "None", doubleTap: false, expected: .unbound)
+        ]
+
+        for slot in slots {
+            let defaults = IsolatedUserDefaults.make()
+            defaults.set(slot.keyCode, forKey: "cotabbyFullAcceptanceKeyCode")
+            defaults.set(slot.modifiers, forKey: "cotabbyFullAcceptanceKeyModifiers")
+            defaults.set(slot.label, forKey: "cotabbyFullAcceptanceKeyLabel")
+            defaults.set(slot.doubleTap, forKey: "cotabbyDoubleTapAcceptsEntireSuggestion")
+
+            let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
+
+            XCTAssertEqual(data.shortcuts.fullAcceptance, slot.expected)
+            XCTAssertEqual(defaults.object(forKey: "cotabbyFullAcceptanceKeyCode") as? Int, slot.keyCode)
+            XCTAssertEqual(defaults.object(forKey: "cotabbyFullAcceptanceKeyModifiers") as? Int, slot.modifiers)
+            XCTAssertEqual(defaults.string(forKey: "cotabbyFullAcceptanceKeyLabel"), slot.label)
+            XCTAssertEqual(defaults.object(forKey: "cotabbyDoubleTapAcceptsEntireSuggestion") as? Bool, slot.doubleTap)
+        }
     }
 
     // MARK: - Custom rules: absent seeds defaults, present is honored
 
     func test_load_customRulesAbsentSeedsBaseline() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
 
@@ -193,7 +274,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_customRulesPresentHonoredVerbatim() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         defaults.set(["Write in the user's voice"], forKey: "cotabbyCustomRules")
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
@@ -204,7 +285,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     // MARK: - Legacy custom-indicator PNG scrub
 
     func test_load_scrubsLegacyCustomIndicatorImageData() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         defaults.set(Data([0x1, 0x2, 0x3]), forKey: "cotabbyCustomIndicatorImageData")
 
         _ = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
@@ -215,7 +296,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     // MARK: - Save / load round-trips
 
     func test_load_automaticTypoFixingDefaultsOff() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
 
@@ -223,7 +304,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_menuBarIconDefaultsVisible() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
 
@@ -231,7 +312,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_lowPowerModeAutoDisableDefaultsOn() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
 
@@ -239,7 +320,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_saveThenLoad_roundTripsScalarFields() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         let store = SuggestionSettingsStore(userDefaults: defaults)
 
         store.saveGloballyEnabled(false)
@@ -270,7 +351,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_saveThenLoad_roundTripsIndefinitePause() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         let store = SuggestionSettingsStore(userDefaults: defaults)
 
         store.savePauseState(.indefinitely)
@@ -279,7 +360,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_loadDropsExpiredTimedPause() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         let store = SuggestionSettingsStore(userDefaults: defaults)
 
         store.savePauseState(.until(Date().addingTimeInterval(-1)))
@@ -289,22 +370,30 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_fadeInSuggestionsDefaultsOn() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
 
-        XCTAssertTrue(SuggestionSettingsStore.defaultFadeInSuggestions)
         XCTAssertTrue(data.fadeInSuggestions)
     }
 
+    func test_matchesHostTextSize_defaultsOffAndRoundTrips() async {
+        let defaults = IsolatedUserDefaults.make()
+        let store = SuggestionSettingsStore(userDefaults: defaults)
+
+        XCTAssertFalse(store.load(configuration: .standard).matchesHostTextSize, "off keeps the user's size tuning")
+
+        store.saveMatchesHostTextSize(true)
+        XCTAssertTrue(store.load(configuration: .standard).matchesHostTextSize)
+    }
+
     func test_load_fadeInDurationDefaultsToSecondFastestTick() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
 
         // The UI reflects duration across the slider range, so 0.10s maps to speed-axis 0.25:
         // the second-fastest tick in the 0.05...0.30 band shown in Appearance settings.
-        XCTAssertEqual(SuggestionSettingsStore.defaultFadeInDuration, 0.10, accuracy: 0.0001)
         XCTAssertEqual(
             SuggestionSettingsStore.minimumFadeInDuration
                 + SuggestionSettingsStore.maximumFadeInDuration
@@ -320,7 +409,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_migratesShippedFastestDefaultWithoutReenablingFade() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         // v0.6.1-beta wrote its 0.05s default during every load, even when the slider was untouched.
         defaults.set(0.05, forKey: "cotabbyFadeInDurationSeconds")
         defaults.set(false, forKey: "cotabbyFadeInSuggestions")
@@ -333,7 +422,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_preservesCustomizedFadeInDurationDuringDefaultMigration() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         defaults.set(0.25, forKey: "cotabbyFadeInDurationSeconds")
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
@@ -343,7 +432,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_preservesFastestTickChosenAfterDefaultMigration() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         let store = SuggestionSettingsStore(userDefaults: defaults)
         // First launch upgrades the shipped default and records the one-time revision.
         defaults.set(0.05, forKey: "cotabbyFadeInDurationSeconds")
@@ -358,7 +447,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_clampsOutOfRangeFadeInDuration() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         // Above the ceiling: must clamp down so a hand-edited default can't strand the user on a fade
         // long enough to read as the suggestion lagging the caret.
         defaults.set(5.0, forKey: "cotabbyFadeInDurationSeconds")
@@ -373,20 +462,18 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_saveThenLoad_roundTripsAcceptanceKey() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         let store = SuggestionSettingsStore(userDefaults: defaults)
 
-        store.saveAcceptanceKey(keyCode: 36, modifiers: [], label: "Return")
+        store.saveAcceptanceKey(SuggestionShortcutBindingSettings(keyCode: 36, modifiers: [], label: "Return"))
 
         let data = store.load(configuration: .standard)
 
-        XCTAssertEqual(data.acceptanceKeyCode, 36)
-        XCTAssertEqual(data.acceptanceKeyLabel, "Return")
-        XCTAssertTrue(data.acceptanceKeyModifiers.isEmpty)
+        XCTAssertEqual(data.shortcuts.acceptance, SuggestionShortcutBindingSettings(keyCode: 36, modifiers: [], label: "Return"))
     }
 
     func test_load_clampsOutOfRangeGhostTextOpacity() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         // Below the floor: must clamp up rather than render the suggestion invisible.
         defaults.set(0.01, forKey: "cotabbyGhostTextOpacity")
 
@@ -398,7 +485,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     // MARK: - Ghost text size multiplier
 
     func test_load_defaultsGhostTextSizeMultiplierWhenUnset() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
 
@@ -410,7 +497,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_clampsOutOfRangeGhostTextSizeMultiplier() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         // Above the ceiling: must clamp down so a hand-edited default can't render giant ghost text.
         defaults.set(5.0, forKey: "cotabbyGhostTextSizeMultiplier")
 
@@ -426,7 +513,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     // MARK: - Spelling dictionaries
 
     func test_load_spellingDictionariesAbsentDefaultsToEnglish() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
 
@@ -437,7 +524,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_spellingDictionariesFiltersUnknownCodesAndStabilizesOrder() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         defaults.set([" ru ", "unknown", "de", "ru"], forKey: "cotabbyEnabledSpellingDictionaryCodes")
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
@@ -450,7 +537,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_spellingDictionariesPreservesExplicitEmptySelection() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         defaults.set([String](), forKey: "cotabbyEnabledSpellingDictionaryCodes")
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
@@ -461,7 +548,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     // MARK: - Power-based switching profiles
 
     func test_load_powerProfileEnginesDefaultToOpenSourceWhenAbsent() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
 
@@ -472,7 +559,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_saveThenLoad_roundTripsPowerProfileEngines() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         let store = SuggestionSettingsStore(userDefaults: defaults)
 
         store.saveBatteryEngine(.appleIntelligence)
@@ -491,7 +578,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_endpointDefaultsAndSettingsRoundTrip() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         let store = SuggestionSettingsStore(userDefaults: defaults)
 
         let initial = store.load(configuration: .standard)
@@ -513,7 +600,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_legacyModelOnlyProfilePreservedWithOpenSourceEngine() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         // A user upgrading from the model-only release has filenames but no engine keys. The model
         // selections must survive and the engine must resolve to Open Source so their setup is intact.
         defaults.set("small-model.gguf", forKey: "cotabbyBatteryModelFilename")
@@ -530,7 +617,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     // MARK: - Custom suggestion text color
 
     func test_load_normalizesPersistedColorHexAndWritesItBack() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         // Hand-written value: leading #, lowercase, stray whitespace. The store must canonicalize it
         // so the overlay and the picker agree on one representation.
         defaults.set("  #a1b2c3 ", forKey: "cotabbyCustomSuggestionTextColorHex")
@@ -542,7 +629,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_discardsMalformedColorHex() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         defaults.set("ZZZZZZ", forKey: "cotabbyCustomSuggestionTextColorHex")
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
@@ -553,7 +640,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_saveCustomSuggestionTextColorHex_persistsValueAndNilRemoves() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         let store = SuggestionSettingsStore(userDefaults: defaults)
 
         store.saveCustomSuggestionTextColorHex("AABBCC")
@@ -615,7 +702,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
             (24, 16, 24, 24)         // inverted pair: ceiling raised to the floor
         ]
         for testCase in cases {
-            let defaults = makeIsolatedDefaults()
+            let defaults = IsolatedUserDefaults.make()
             if let floor = testCase.floor { defaults.set(floor, forKey: "cotabbyGhostFontSizeFloor") }
             if let ceiling = testCase.ceiling { defaults.set(ceiling, forKey: "cotabbyGhostFontSizeCeiling") }
 
@@ -640,7 +727,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_capsPersistedExtendedContext() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         let maximum = SuggestionSettingsStore.maximumExtendedContextCharacters
         defaults.set(String(repeating: "x", count: maximum + 300), forKey: "cotabbyExtendedContext")
 
@@ -663,7 +750,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     // MARK: - Disabled-app rule sanitization
 
     func test_load_dropsDisabledAppRulesWithBlankBundleIdentifiers() async throws {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         // A rule without a bundle identifier can never match a focused app, so it must be dropped
         // on load instead of lingering as an unmatchable ghost row in Settings.
         let persisted = [
@@ -679,14 +766,33 @@ final class SuggestionSettingsStoreTests: XCTestCase {
         XCTAssertEqual(data.disabledAppRules.first?.displayName, "com.example.keep")
     }
 
-    func test_sortedDisabledAppRules_tieBreaksEqualNamesByBundleIdentifier() async {
-        let sorted = SuggestionSettingsStore.sortedDisabledAppRules([
+    func test_sortedByDisplayName_tieBreaksEqualNamesByBundleIdentifier() async {
+        let sorted = SuggestionSettingsStore.sortedByDisplayName([
             DisabledApplicationRule(bundleIdentifier: "com.z.notes", displayName: "Notes"),
             DisabledApplicationRule(bundleIdentifier: "com.a.notes", displayName: "notes")
         ])
 
         // Case-insensitively equal display names must order deterministically by identifier.
         XCTAssertEqual(sorted.map(\.bundleIdentifier), ["com.a.notes", "com.z.notes"])
+    }
+
+    func test_upserting_replacesTheEntryForTheSameAppAndKeepsListedOrder() async {
+        let existing = [
+            DisabledApplicationRule(bundleIdentifier: "com.example.alpha", displayName: "Alpha"),
+            DisabledApplicationRule(bundleIdentifier: "com.example.mid", displayName: "Mid")
+        ]
+
+        let renamed = SuggestionSettingsStore.upserting(
+            DisabledApplicationRule(bundleIdentifier: "com.example.alpha", displayName: "Zulu"),
+            into: existing
+        )
+        XCTAssertEqual(renamed.map(\.displayName), ["Mid", "Zulu"], "one entry per app, re-sorted by name")
+
+        let added = SuggestionSettingsStore.upserting(
+            DisabledApplicationRule(bundleIdentifier: "com.example.beta", displayName: "beta"),
+            into: existing
+        )
+        XCTAssertEqual(added.map(\.bundleIdentifier), ["com.example.alpha", "com.example.beta", "com.example.mid"])
     }
 
     func test_normalizedBundleIdentifier_nilAndBlankCollapseToNil() async {
@@ -698,7 +804,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     // MARK: - Corrupt persisted types degrade gracefully
 
     func test_load_recoversFromWrongValueTypesInDefaults() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         // A hand-edited or corrupted plist can hold the wrong type under our keys. Load must treat
         // each one as "present but unusable" and degrade to a safe value instead of crashing.
         // Data is used for the user name because UserDefaults converts numbers to strings.
@@ -719,10 +825,10 @@ final class SuggestionSettingsStoreTests: XCTestCase {
 
     func test_resetToDefaults_clearsAllKeysAndReloadsDefaults() async {
         // Baseline: defaults resolved from a clean suite.
-        let pristine = SuggestionSettingsStore(userDefaults: makeIsolatedDefaults())
+        let pristine = SuggestionSettingsStore(userDefaults: IsolatedUserDefaults.make())
             .load(configuration: .standard)
 
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         let store = SuggestionSettingsStore(userDefaults: defaults)
 
         // Dirty every persisted field with a genuine non-default (correct types, through the same save
@@ -774,9 +880,9 @@ final class SuggestionSettingsStoreTests: XCTestCase {
         store.savePredictAheadWhileTyping(false)
         store.saveFadeInSuggestions(false)
         store.saveFadeInDurationSeconds(0.25)
-        store.saveAcceptanceKey(keyCode: 36, modifiers: [], label: "Return")
-        store.saveFullAcceptanceKey(keyCode: 49, modifiers: [], label: "Space")
-        store.saveGlobalToggleKey(keyCode: 47, modifiers: [], label: ".")
+        store.saveAcceptanceKey(SuggestionShortcutBindingSettings(keyCode: 36, modifiers: [], label: "Return"))
+        store.saveFullAcceptance(.doubleTapOfAcceptWord)
+        store.saveGlobalToggleKey(SuggestionShortcutBindingSettings(keyCode: 47, modifiers: [], label: "."))
         store.saveAcceptanceGranularity(.phrase)
         store.savePowerBasedModelSwitchingEnabled(true)
         store.saveBatteryEngine(.appleIntelligence)
@@ -797,17 +903,12 @@ final class SuggestionSettingsStoreTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: "cotabbyResponseLanguage"), "the legacy key must be scrubbed too")
     }
 
-    // MARK: - helpers
-
-    /// Each store test gets its own isolated UserDefaults so state cannot leak between cases.
-    /// `removePersistentDomain` resets the in-memory suite to a clean slate before use, and the
-    /// teardown block removes whatever the test persisted so suites do not accumulate on disk.
     // MARK: - Phrase memory is opt-in
 
     /// A fresh install has no key at all. Phrase memory must read as OFF there: it is the only
     /// context source that durably records the user's own sentences, so it is chosen, not inherited.
     func test_load_phraseMemoryIsOffWhenTheKeyWasNeverSet() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
 
         let data = SuggestionSettingsStore(userDefaults: defaults).load(configuration: .standard)
 
@@ -817,7 +918,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     /// The same absent key is what an existing user updating into this build has, so they must land
     /// off too — a feature that starts remembering what someone writes cannot arrive switched on.
     func test_load_phraseMemoryIsOffForAnExistingUserWithOtherSettingsStored() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         // A populated domain that predates the feature: every other context key present, this one not.
         defaults.set(true, forKey: "cotabbySurfaceContextEnabled")
         defaults.set(true, forKey: "cotabbyClipboardContextEnabled")
@@ -831,9 +932,9 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     }
 
     func test_load_phraseMemoryHonoursAnExplicitChoiceInEitherDirection() async {
-        let enabledDefaults = makeIsolatedDefaults()
+        let enabledDefaults = IsolatedUserDefaults.make()
         enabledDefaults.set(true, forKey: "cotabbyPhraseMemoryEnabled")
-        let disabledDefaults = makeIsolatedDefaults()
+        let disabledDefaults = IsolatedUserDefaults.make()
         disabledDefaults.set(false, forKey: "cotabbyPhraseMemoryEnabled")
 
         XCTAssertTrue(
@@ -849,7 +950,7 @@ final class SuggestionSettingsStoreTests: XCTestCase {
     /// Turning the feature off must not touch the phrases already learned — the user asked to stop
     /// learning, not to be forgotten. Only "Forget What Was Learned" clears that key.
     func test_savePhraseMemoryDisabledLeavesStoredPhrasesAlone() async {
-        let defaults = makeIsolatedDefaults()
+        let defaults = IsolatedUserDefaults.make()
         let store = PhraseMemoryStore(defaults: defaults)
         store.record(committedText: "let me know if that works for you", bundleIdentifier: nil)
         store.record(committedText: "let me know if that works for you", bundleIdentifier: nil)
@@ -859,13 +960,4 @@ final class SuggestionSettingsStoreTests: XCTestCase {
         XCTAssertEqual(PhraseMemoryStore(defaults: defaults).phraseCount, 1)
     }
 
-    private func makeIsolatedDefaults() -> UserDefaults {
-        let suiteName = TestDefaults.uniqueSuiteName("cotabby.test.settingsStore.")
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-        addTeardownBlock {
-            defaults.removePersistentDomain(forName: suiteName)
-        }
-        return defaults
-    }
 }

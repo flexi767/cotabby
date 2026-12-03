@@ -10,21 +10,14 @@ import XCTest
 /// enters through the semantic `InputMonitorKeyEvent` seams, so no real CGEvent tap is installed.
 @MainActor
 final class InputMonitorTests: XCTestCase {
-    /// XCTest's app-host memory checker can deallocate `@MainActor` service objects outside the
-    /// executor context Swift expects, which crashes in the runtime's actor deinit path.
-    /// Retaining the handful of monitors for the process lifetime keeps these tests about routing.
-    private static var retainedMonitors: [InputMonitor] = []
-
     private static let tab: CGKeyCode = 48
     private static let backtick: CGKeyCode = 50
 
     private func makeMonitor() -> InputMonitor {
-        let monitor = InputMonitor(
+        TestLifetime.retain(InputMonitor(
             permissionProvider: { true },
             suppressionController: InputSuppressionController()
-        )
-        Self.retainedMonitors.append(monitor)
-        return monitor
+        ))
     }
 
     /// Installs an `onEvent` that records every delivered kind and answers with `accepts`.
@@ -109,7 +102,8 @@ final class InputMonitorTests: XCTestCase {
         let bindings: [(label: String, keyCode: CGKeyCode)] = [("word accept", Self.tab), ("full accept", Self.backtick)]
         for binding in bindings {
             let monitor = makeMonitor()
-            monitor.isAcceptTapOwningAcceptKeys = true
+            // Staged directly: `setAcceptInterceptionActive` would install a real CGEvent tap.
+            _ = monitor.acceptTapLifecycle.setReason(.suggestion, active: true, hasPermission: true)
             monitor.fullAcceptanceBindingProvider = { (Self.backtick, []) }
             let delivered = recordKinds(on: monitor, accepts: true)
 
@@ -119,15 +113,15 @@ final class InputMonitorTests: XCTestCase {
     }
 
     /// Regression: while an emoji `:query` capture is open, the observer must keep routing the accept
-    /// key (Tab) to `onEvent` even when a ghost suggestion is concurrently visible (which sets
-    /// `isAcceptTapOwningAcceptKeys`). The emoji commit fires from this observer pass; suppressing the
+    /// key (Tab) to `onEvent` even when a ghost suggestion is concurrently visible (which makes the
+    /// accept tap own the accept keys). The emoji commit fires from this observer pass; suppressing the
     /// key here let a late async suggestion steal the first Tab, so the emoji never landed on the first
     /// try and only worked once the suggestion had cleared.
     func test_observerRoutesAcceptKeyToEmojiObserverWhileCapturingDespiteVisibleSuggestion() {
         let monitor = makeMonitor()
         // Staged directly: `setCaptureInterceptionActive` would install a real CGEvent tap.
-        monitor.captureInterceptionActive = true
-        monitor.isAcceptTapOwningAcceptKeys = true
+        _ = monitor.acceptTapLifecycle.setReason(.emojiCapture, active: true, hasPermission: true)
+        _ = monitor.acceptTapLifecycle.setReason(.suggestion, active: true, hasPermission: true)
         let delivered = recordKinds(on: monitor, accepts: false)
 
         let captured = monitor.handleObserverKeyDown(InputMonitorKeyEvent(keyCode: Self.tab))
@@ -193,8 +187,9 @@ final class InputMonitorTests: XCTestCase {
     /// A monitor that owns the character accept key. Permission is off so no real event tap is
     /// installed; `handleAcceptKeyDown` is the decision under test.
     private func makeCharacterKeyMonitor(binding: CGKeyCode = isoSection) -> (InputMonitor, () -> Int) {
-        let monitor = InputMonitor(permissionProvider: { false }, suppressionController: InputSuppressionController())
-        Self.retainedMonitors.append(monitor)
+        let monitor = TestLifetime.retain(
+            InputMonitor(permissionProvider: { false }, suppressionController: InputSuppressionController())
+        )
         monitor.acceptanceBindingProvider = { (binding, []) }
         monitor.ownsCharacterAcceptKey = true
         var idlePresses = 0
@@ -374,7 +369,7 @@ final class InputMonitorTests: XCTestCase {
         for testCase in cases {
             let monitor = makeMonitor()
             let deciderResult = testCase.decider
-            monitor.emojiCaptureKeyDecider = { _ in deciderResult }
+            monitor.inlineCommandKeyDecider = { _ in deciderResult }
             monitor.shouldConsumeAcceptKeyProvider = { true }
             let delivered = recordKinds(on: monitor, accepts: true)
 

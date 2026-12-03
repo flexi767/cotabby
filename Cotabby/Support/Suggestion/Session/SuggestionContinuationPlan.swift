@@ -40,10 +40,6 @@ nonisolated struct SuggestionContinuationPlan: Equatable, Sendable {
         requestSnapshot = SpeculativeAcceptanceContext.optimisticSnapshot(after: target, inserting: joiningSeparator)
     }
 
-    func matchesSource(_ snapshot: FocusedInputSnapshot) -> Bool {
-        Self.matches(snapshot, expected: sourceSnapshot)
-    }
-
     func matchesTarget(_ snapshot: FocusedInputSnapshot) -> Bool {
         Self.matches(snapshot, expected: targetSnapshot) || matchesShiftedWindow(snapshot, expected: targetSnapshot)
     }
@@ -106,7 +102,7 @@ nonisolated struct SuggestionContinuationPlan: Equatable, Sendable {
     /// to web fields with the same real focus sequence and frame; native fields, missing geometry,
     /// and legacy snapshots without a sequence continue to require the exact element identifier.
     static func sameFocusedField(_ snapshot: FocusedInputSnapshot, context expected: FocusedInputContext) -> Bool {
-        guard snapshot.sessionIdentity == expected.sessionIdentity,
+        guard snapshot.sessionIdentity.continues(expected.sessionIdentity),
               snapshot.role == expected.role, snapshot.subrole == expected.subrole else { return false }
         if snapshot.elementIdentifier == expected.elementIdentifier { return true }
         guard snapshot.isWebContentField, expected.isWebContentField,

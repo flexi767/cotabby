@@ -37,7 +37,9 @@ enum SettingsItem: String, CaseIterable, Identifiable {
     case showMenuBarIcon
     case showKeyHint
     case ghostTextColor
+    case ghostTextStyle
     case ghostTextOpacity
+    case matchHostTextSize
     case ghostTextSize
     case ghostTextSizeFloor
     case ghostTextSizeCeiling
@@ -88,13 +90,13 @@ enum SettingsItem: String, CaseIterable, Identifiable {
     case acceptanceMode
     case acceptWord
     case acceptEntireSuggestion
+    case tabLeavesSingleLineFields
     case toggleTabby
     // Apps
     case disabledApps
     case suggestInIntegratedTerminals
     // Permissions
     case accessibility
-    case inputMonitoring
     case screenRecording
     // Performance
     case performanceTracking
@@ -138,7 +140,9 @@ enum SettingsItem: String, CaseIterable, Identifiable {
         case .showMenuBarIcon: return "Show Cotabby in Menu Bar"
         case .showKeyHint: return "Show Accept-Key Hint"
         case .ghostTextColor: return "Ghost Text Color"
+        case .ghostTextStyle: return "Ghost Text Style"
         case .ghostTextOpacity: return "Ghost Text Opacity"
+        case .matchHostTextSize: return "Match Original Text Size"
         case .ghostTextSize: return "Ghost Text Size"
         case .ghostTextSizeFloor: return "Smallest Ghost Text"
         case .ghostTextSizeCeiling: return "Largest Ghost Text"
@@ -182,11 +186,11 @@ enum SettingsItem: String, CaseIterable, Identifiable {
         case .acceptanceMode: return "Acceptance Mode"
         case .acceptWord: return "Accept Word"
         case .acceptEntireSuggestion: return "Accept Entire Suggestion"
+        case .tabLeavesSingleLineFields: return "Tab Moves to Next Field"
         case .toggleTabby: return "Toggle Cotabby"
         case .disabledApps: return "Disabled Apps"
         case .suggestInIntegratedTerminals: return "Suggest in Integrated Terminals"
         case .accessibility: return "Accessibility"
-        case .inputMonitoring: return "Input Monitoring"
         case .screenRecording: return "Screen Recording"
         case .performanceTracking: return "Enable Performance Tracking"
         case .suggestionQualityStats: return "Suggestion Quality"
@@ -228,7 +232,9 @@ enum SettingsItem: String, CaseIterable, Identifiable {
         case .showMenuBarIcon: return "menubar.rectangle"
         case .showKeyHint: return "keyboard"
         case .ghostTextColor: return "paintpalette"
+        case .ghostTextStyle: return "bold.italic.underline"
         case .ghostTextOpacity: return "circle.lefthalf.filled"
+        case .matchHostTextSize: return "equal.square"
         case .ghostTextSize: return "textformat.size"
         case .ghostTextSizeFloor: return "arrow.down.to.line"
         case .ghostTextSizeCeiling: return "arrow.up.to.line"
@@ -272,11 +278,11 @@ enum SettingsItem: String, CaseIterable, Identifiable {
         case .acceptanceMode: return "textformat.abc"
         case .acceptWord: return "arrow.right.to.line"
         case .acceptEntireSuggestion: return "text.insert"
+        case .tabLeavesSingleLineFields: return "arrow.right.to.line.compact"
         case .toggleTabby: return "power.circle"
         case .disabledApps: return "nosign"
         case .suggestInIntegratedTerminals: return "terminal"
         case .accessibility: return "accessibility"
-        case .inputMonitoring: return "keyboard"
         case .screenRecording: return "camera.viewfinder"
         case .performanceTracking: return "stopwatch"
         case .suggestionQualityStats: return "checkmark.seal"
@@ -301,8 +307,8 @@ enum SettingsItem: String, CaseIterable, Identifiable {
              .inlineMacros, .onboarding, .resetAllSettings:
             return .general
         case .suggestionDisplay, .streamWhileGenerating, .fadeInSuggestions, .showFieldIndicator,
-             .showWordCount, .showMenuBarIcon, .showKeyHint, .ghostTextColor,
-             .ghostTextOpacity, .ghostTextSize, .ghostTextSizeFloor, .ghostTextSizeCeiling:
+             .showWordCount, .showMenuBarIcon, .showKeyHint, .ghostTextColor, .ghostTextStyle,
+             .ghostTextOpacity, .matchHostTextSize, .ghostTextSize, .ghostTextSizeFloor, .ghostTextSizeCeiling:
             return .appearance
         case .emojiPicker, .emojiSkinTone, .emojiPeopleStyle, .emojiHistory:
             return .emoji
@@ -317,11 +323,11 @@ enum SettingsItem: String, CaseIterable, Identifiable {
              .downloadModels, .huggingFaceBrowser, .modelsFolder, .lmStudio,
              .endpointBaseURL, .endpointAPIMode, .endpointAPIKey, .endpointStatus, .endpointModel:
             return .engineAndModel
-        case .acceptanceMode, .acceptWord, .acceptEntireSuggestion, .toggleTabby:
+        case .acceptanceMode, .acceptWord, .acceptEntireSuggestion, .tabLeavesSingleLineFields, .toggleTabby:
             return .shortcuts
         case .disabledApps, .suggestInIntegratedTerminals:
             return .apps
-        case .accessibility, .inputMonitoring, .screenRecording:
+        case .accessibility, .screenRecording:
             return .permissions
         case .performanceTracking, .suggestionQualityStats, .resourceUsage, .recentRequests:
             return .performance
@@ -360,7 +366,9 @@ enum SettingsItem: String, CaseIterable, Identifiable {
         case .showMenuBarIcon: return "Hide menu bar clutter while Cotabby keeps running."
         case .showKeyHint: return "Show the accept-key badge beside the ghost text."
         case .ghostTextColor: return "Pick the color of the inline suggestion."
+        case .ghostTextStyle: return "Draw suggestions bold, italic, or both."
         case .ghostTextOpacity: return "How faint the suggestion looks before you accept it."
+        case .matchHostTextSize: return "Draw suggestions at exactly the size of the text you are typing."
         case .ghostTextSize: return "Scale suggestions if the ghost text looks too big or small."
         case .ghostTextSizeFloor:
             return "The smallest point size ghost text may render at."
@@ -406,11 +414,11 @@ enum SettingsItem: String, CaseIterable, Identifiable {
         case .acceptanceMode: return "Whether the accept key takes a word or a phrase."
         case .acceptWord: return "The key that inserts the next word."
         case .acceptEntireSuggestion: return "The key, or the Accept Word key pressed twice, that inserts the whole suggestion."
+        case .tabLeavesSingleLineFields: return "Let Tab move between form fields instead of accepting in one-line fields."
         case .toggleTabby: return "A global hotkey that turns Cotabby on or off."
         case .disabledApps: return "Apps where Cotabby never autocompletes."
         case .suggestInIntegratedTerminals: return "Ghost text in VS Code and Cursor terminals."
-        case .accessibility: return "Required to read the focused field and caret."
-        case .inputMonitoring: return "Required to see keystrokes and the accept key."
+        case .accessibility: return "Required to read the focused field, typing, and the accept key."
         case .screenRecording: return "Optional visual context from the focused window."
         case .performanceTracking: return "Record timing for every model request."
         case .suggestionQualityStats: return "Shown, accepted, and withheld counters."
@@ -502,10 +510,16 @@ enum SettingsItem: String, CaseIterable, Identifiable {
                     "show key"]
         case .ghostTextColor:
             return ["color", "ghost", "theme", "dark", "light", "tint", "appearance",
-                    "highlight", "shade"]
+                    "highlight", "shade", "white"]
+        case .ghostTextStyle:
+            return ["bold", "italic", "style", "font", "weight", "slant", "emphasis",
+                    "ghost", "appearance"]
         case .ghostTextOpacity:
             return ["opacity", "transparency", "fade", "alpha", "translucent", "dim",
                     "brightness", "visibility"]
+        case .matchHostTextSize:
+            return ["match", "same size", "original", "host", "font size", "text size", "exact",
+                    "native", "actual size", "size"]
         case .ghostTextSize:
             return ["size", "font size", "scale", "bigger", "smaller", "larger", "text size",
                     "zoom", "multiplier", "too big", "too small"]
@@ -635,6 +649,9 @@ enum SettingsItem: String, CaseIterable, Identifiable {
             return ["accept all", "entire", "full", "shortcut", "complete", "all",
                     "whole", "everything", "keybind", "binding", "double tap", "double-tap",
                     "twice", "tab tab", "press twice"]
+        case .tabLeavesSingleLineFields:
+            return ["tab", "form", "forms", "next field", "field navigation", "single line",
+                    "one line", "input", "move focus", "tab order"]
         case .toggleTabby:
             return ["toggle", "global", "on off", "shortcut", "hotkey", "pause",
                     "enable", "disable", "keybind", "binding", "tabby"]
@@ -647,10 +664,7 @@ enum SettingsItem: String, CaseIterable, Identifiable {
                     "ghost text in terminal"]
         case .accessibility:
             return ["accessibility", "ax", "permission", "access", "system settings",
-                    "privacy", "grant", "allow"]
-        case .inputMonitoring:
-            return ["input", "monitoring", "keystrokes", "permission", "keyboard",
-                    "privacy", "system settings", "grant", "allow"]
+                    "privacy", "grant", "allow", "input", "monitoring", "keystrokes", "keyboard"]
         case .screenRecording:
             return ["screen", "recording", "screenshot", "permission", "ocr", "vision",
                     "privacy", "system settings", "grant", "allow"]
@@ -690,6 +704,30 @@ enum SettingsItem: String, CaseIterable, Identifiable {
     /// typo tolerance come from `SettingsSearchRanker`, so this stays a thin catalog accessor.
     static func results(for query: String) -> [SettingsItem] {
         SettingsSearchRanker.rank(query, in: allCases)
+    }
+}
+
+/// The text typed into a settings search field. Both search surfaces (the sidebar and Home) hold
+/// one, so "is there a query" and "what does it match" are answered by the same rule and the two
+/// cannot disagree about whitespace-only input.
+struct SettingsSearchQuery: Equatable {
+    var text = ""
+
+    var trimmed: String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Whitespace alone is not a query: the surface keeps showing its idle content.
+    var isBlank: Bool {
+        trimmed.isEmpty
+    }
+
+    /// Matches most relevant first, optionally capped. The list a surface renders and the item its
+    /// Return key opens must both come from here so the key always opens what the list shows.
+    func results(limit: Int? = nil) -> [SettingsItem] {
+        let ranked = SettingsItem.results(for: trimmed)
+        guard let limit else { return ranked }
+        return Array(ranked.prefix(limit))
     }
 }
 

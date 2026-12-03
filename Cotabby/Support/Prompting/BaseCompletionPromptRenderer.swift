@@ -20,7 +20,6 @@ enum BaseCompletionPromptRenderer {
 
     static func prompt(
         prefixText: String,
-        applicationName: String,
         userName: String?,
         trailingText: String = "",
         maxSuffixCharacters: Int = 192,
@@ -57,23 +56,19 @@ enum BaseCompletionPromptRenderer {
             sections.append(Self.contextSection("language", language, priority: 50, maxChars: 300))
         }
         if let notes = Self.nonEmpty(extendedContext) {
-            // `maxChars` must stay at or above `SuggestionSettingsModel.maximumExtendedContextCharacters`
+            // `maxChars` must stay at or above `SuggestionSettingsStore.maximumExtendedContextCharacters`
             // plus this label (~32 chars) so the full user-entered Extended Context survives here instead
             // of being silently clipped far under the advertised cap. It still competes for the total
-            // total budget below (priority 40), so an unusually long prefix can trim it, but in normal use
+            // budget below (priority 40), so an unusually long prefix can trim it, but in normal use
             // the whole blob lands.
             sections.append(Self.contextSection("notes", "Notes the writer keeps in mind: \(notes)", priority: 40, maxChars: 1300))
         }
-        if let phrases = Self.phrasesLine(learnedPhrases) {
-            // Above notes, clipboard, and screen: a phrase that starts with the words already typed
-            // is the most directly actionable context this prompt can carry — it names the exact
-            // sentence this writer finishes this way, rather than describing their situation. Below
-            // the language hint, because getting the language wrong is worse than missing a habit.
-            sections.append(Self.contextSection("phrases", phrases, priority: 45, maxChars: 300))
-        }
-        if let history = Self.historySection(historyExamples) {
-            sections.append(history)
-        }
+        // Sections are ordered from least to most volatile so a change invalidates as little of the
+        // cached prompt as possible: everything after the first changed byte is re-decoded. The
+        // clipboard is pinned per field and the screen excerpt only changes on a material update
+        // (`VisualContextExcerptStability`), while history examples move every few words. History
+        // therefore follows the screen text: placed before it, each history step re-decoded the
+        // whole screen section (up to ~1,200 tokens) as well.
         if let clip = Self.nonEmpty(clipboardContext) {
             sections.append(Self.contextSection("clipboard", "On the clipboard: \(clip)", priority: 35, maxChars: 400))
         }
@@ -81,6 +76,15 @@ enum BaseCompletionPromptRenderer {
             sections.append(Self.contextSection(
                 "screen", "Nearby on screen: \(screen)", priority: screenPriority, maxChars: maxScreenCharacters
             ))
+        }
+        if let phrases = Self.phrasesLine(learnedPhrases) {
+            // A phrase that starts with the words already typed is the most directly actionable
+            // context this prompt can carry, so its priority is above notes, clipboard, and screen.
+            // It follows them in order because it changes with what is being typed.
+            sections.append(Self.contextSection("phrases", phrases, priority: 45, maxChars: 300))
+        }
+        if let history = Self.historySection(historyExamples) {
+            sections.append(history)
         }
         let followingText = String(trailingText.prefix(max(0, maxSuffixCharacters)))
         if !followingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -102,8 +106,8 @@ enum BaseCompletionPromptRenderer {
         }
         // The caret prefix: top priority so it is never starved, kept by its END (the text nearest
         // the caret), and rendered last with no label so the model continues from where the user
-        // stopped. `applicationName` is intentionally not stated; app/window metadata biases a base
-        // model toward code/numbers over prose.
+        // stopped. The application name is intentionally not stated here; app/window metadata biases
+        // a base model toward code/numbers over prose.
         sections.append(
             PromptSection(
                 name: "prefix",
@@ -152,9 +156,10 @@ enum BaseCompletionPromptRenderer {
 
     /// The user's own earlier sentences, quoted. A base model conditions strongly on nearby text in
     /// the same voice, so a couple of real examples pull its word choice toward how this person
-    /// writes. Sits after the stable preface and before the per-keystroke clipboard and screen
-    /// sections: the examples change only every few words (`TypingHistoryQuery.stableText`), so
-    /// placing them earlier keeps more of the prompt's head reusable from the KV cache.
+    /// writes. Sits after the clipboard and screen sections and before the caret text: the examples
+    /// change every few words (`TypingHistoryQuery.stableText`), more often than the pinned
+    /// clipboard or the screen excerpt, so placing them last keeps the larger sections reusable
+    /// from the KV cache.
     ///
     /// All or nothing, like the "following" section: a budget-trimmed history section could end
     /// on an unclosed quote, and the model would then read the live caret text as part of that

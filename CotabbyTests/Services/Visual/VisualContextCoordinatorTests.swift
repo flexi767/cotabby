@@ -12,13 +12,89 @@ final class VisualContextCoordinatorTests: XCTestCase {
         var notifications = 0
         coordinator.onInjectedContextReady = { _ in notifications += 1 }
         coordinator.startSessionIfNeeded(for: live, configuration: .local)
-        defer { coordinator.cancel(resetState: true) }
+        defer { coordinator.cancel() }
         try await waitUntil { generator.contexts.count >= 1 && coordinator.status == .ready }
         live = CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Updated draft")
         try await waitUntil { generator.contexts.count >= 2 }
         XCTAssertEqual(generator.contexts.last?.precedingText, "Updated draft")
         XCTAssertEqual(notifications, 1, "Identical screen text must not restart predictions every refresh")
         generator.text = "A new message arrived"
+        try await waitUntil { notifications == 2 }
+        XCTAssertEqual(coordinator.latestExcerpt, generator.text)
+    }
+
+    func test_screenChangeExplainedByTheFieldsOwnEditIsNotReportedAsNavigation() async throws {
+        // Accepting words puts them on screen. A refresh that sees both new field text and new screen
+        // text must not look like navigation, or it retires the suggestion the user is accepting.
+        let generator = StubVisualContextGenerator()
+        let coordinator = makeCoordinator(generator)
+        var live = CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Please review")
+        coordinator.refreshContextProvider = { live }
+        var notifications = 0
+        coordinator.onInjectedContextReady = { _ in notifications += 1 }
+        coordinator.startSessionIfNeeded(for: live, configuration: .local)
+        defer { coordinator.cancel() }
+        try await waitUntil { notifications == 1 }
+
+        live = CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Please review the attached")
+        generator.text = "Please review the attached"
+        try await waitUntil { coordinator.latestExcerpt == "Please review the attached" }
+        XCTAssertEqual(notifications, 1, "The user's own accepted words changed the screen")
+
+        // An edit does not explain the rest of the screen: the same draft carried into another
+        // conversation shows that conversation's lines, and that is still navigation.
+        live = CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Please review the attached file")
+        generator.text = "Please review the attached file\nA new message arrived"
+        try await waitUntil { notifications == 2 }
+    }
+
+    func test_acceptLandingMidCaptureIsStillTheFieldsOwnEdit() async throws {
+        // The refresh reads the field, then an accept lands before the screenshot. The pixels show
+        // words the pre-capture text lacks; the text read after OCR must still claim them.
+        let generator = StubVisualContextGenerator()
+        let coordinator = makeCoordinator(generator)
+        var live = CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Please review")
+        coordinator.refreshContextProvider = { live }
+        var notifications = 0
+        coordinator.onInjectedContextReady = { _ in notifications += 1 }
+        coordinator.startSessionIfNeeded(for: live, configuration: .local)
+        defer { coordinator.cancel(); generator.pending?.resume(); generator.pending = nil }
+        try await waitUntil { notifications == 1 }
+
+        generator.suspendNext = true
+        try await waitUntil { generator.pending != nil }
+        XCTAssertEqual(generator.contexts.last?.precedingText, "Please review")
+        live = CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Please review the attached")
+        generator.text = "Project agenda and deadline\nPlease review the attached"
+        generator.pending?.resume()
+        generator.pending = nil
+        try await waitUntil { coordinator.latestExcerpt == generator.text }
+        XCTAssertEqual(notifications, 1, "Words accepted during the capture are the user's own edit")
+    }
+
+    func test_ocrJitterKeepsTheCurrentExcerptByteIdenticalWithoutNotifying() async throws {
+        let generator = StubVisualContextGenerator()
+        let original = "Investigate screen context sessi\nThe newest message asks about the deadline"
+        generator.text = original
+        let coordinator = makeCoordinator(generator)
+        let live = CotabbyTestFixtures.focusedInputSnapshot()
+        coordinator.refreshContextProvider = { live }
+        var notifications = 0
+        coordinator.onInjectedContextReady = { _ in notifications += 1 }
+        coordinator.startSessionIfNeeded(for: live, configuration: .local)
+        defer { coordinator.cancel() }
+        try await waitUntil { coordinator.status == .ready }
+
+        // The same screen read again with a truncated title flickering: the prompt keeps the
+        // exact text it already had, so neither the suggestion nor the KV prefix is reset.
+        generator.text = "Investigate screen context sessic\nThe newest message asks about the deadline"
+        let reads = generator.completedCount
+        try await waitUntil { generator.completedCount >= reads + 2 }
+        XCTAssertEqual(coordinator.latestExcerpt, original)
+        XCTAssertEqual(coordinator.excerpt(for: FocusedInputContext(snapshot: live, generation: 1)), original)
+        XCTAssertEqual(notifications, 1)
+
+        generator.text = original + "\nCan you send the final numbers by Friday"
         try await waitUntil { notifications == 2 }
         XCTAssertEqual(coordinator.latestExcerpt, generator.text)
     }
@@ -30,7 +106,7 @@ final class VisualContextCoordinatorTests: XCTestCase {
         let snapshot = CotabbyTestFixtures.focusedInputSnapshot()
         coordinator.refreshContextProvider = { snapshot }
         coordinator.startSessionIfNeeded(for: snapshot, configuration: .local)
-        defer { coordinator.cancel(resetState: true) }
+        defer { coordinator.cancel() }
         try await waitUntil { coordinator.status == .ready }
         allowed = false
         try await waitUntil { coordinator.status == .idle }
@@ -44,7 +120,7 @@ final class VisualContextCoordinatorTests: XCTestCase {
         var live = CotabbyTestFixtures.focusedInputSnapshot()
         coordinator.refreshContextProvider = { live }
         coordinator.startSessionIfNeeded(for: live, configuration: .local)
-        defer { coordinator.cancel(resetState: true) }
+        defer { coordinator.cancel() }
         try await waitUntil { coordinator.status == .ready }
         live = CotabbyTestFixtures.focusedInputSnapshot(elementIdentifier: "other", focusChangeSequence: 2)
         try await waitUntil { coordinator.status == .idle }
@@ -63,7 +139,7 @@ final class VisualContextCoordinatorTests: XCTestCase {
         try await waitUntil { generator.pending != nil }
         XCTAssertEqual(coordinator.status, .ready)
         XCTAssertEqual(coordinator.latestExcerpt, "Project agenda and deadline")
-        coordinator.cancel(resetState: true)
+        coordinator.cancel()
         let completedBeforeResume = generator.completedCount
         generator.pending?.resume()
         generator.pending = nil
@@ -80,10 +156,33 @@ final class VisualContextCoordinatorTests: XCTestCase {
         let snapshot = CotabbyTestFixtures.focusedInputSnapshot()
         coordinator.refreshContextProvider = { snapshot }
         coordinator.startSessionIfNeeded(for: snapshot, configuration: .default)
-        defer { coordinator.cancel(resetState: true) }
+        defer { coordinator.cancel() }
         try await waitUntil { coordinator.status == .ready }
         try await waitUntil { generator.contexts.count >= 2 }
         XCTAssertTrue(generator.configurations.allSatisfy { $0 == .default })
+    }
+
+    func test_sessionStartedWithUnreadableTitleServesExcerptOnceACaptureReadsIt() async throws {
+        let generator = StubVisualContextGenerator()
+        let coordinator = makeCoordinator(generator)
+        // The first poll timed out on the title; the same field's later polls read it.
+        let unreadable = CotabbyTestFixtures.focusedInputSnapshot(windowTitle: nil)
+        let readable = CotabbyTestFixtures.focusedInputSnapshot(windowTitle: "Team chat")
+        var live = unreadable
+        coordinator.refreshContextProvider = { live }
+        coordinator.startSessionIfNeeded(for: unreadable, configuration: .local)
+        defer { coordinator.cancel() }
+        try await waitUntil { coordinator.status == .ready }
+        let readableContext = FocusedInputContext(snapshot: readable, generation: 1)
+        XCTAssertNil(
+            coordinator.excerpt(for: readableContext),
+            "An excerpt captured while the title was unknown must not reach a request that knows it"
+        )
+
+        live = readable
+        let capturesBefore = generator.contexts.count
+        try await waitUntil { generator.contexts.count > capturesBefore && coordinator.excerpt(for: readableContext) != nil }
+        XCTAssertEqual(coordinator.excerpt(for: readableContext), generator.text)
     }
 
     func test_reusedComposerClearsPublishedExcerptDuringNavigationSettleDelay() async throws {
@@ -94,7 +193,7 @@ final class VisualContextCoordinatorTests: XCTestCase {
         var published: String?
         coordinator.onStateChange = { _, excerpt in published = excerpt }
         coordinator.startSessionIfNeeded(for: live, configuration: .local)
-        defer { coordinator.cancel(resetState: true) }
+        defer { coordinator.cancel() }
         try await waitUntil { coordinator.status == .ready }
         XCTAssertNotNil(published)
 
@@ -118,7 +217,7 @@ final class VisualContextCoordinatorTests: XCTestCase {
         let snapshot = CotabbyTestFixtures.focusedInputSnapshot()
         coordinator.refreshContextProvider = { snapshot }
         coordinator.startSessionIfNeeded(for: snapshot, configuration: .local)
-        defer { coordinator.cancel(resetState: true); generator.pending?.resume(); generator.pending = nil }
+        defer { coordinator.cancel(); generator.pending?.resume(); generator.pending = nil }
         try await waitUntil { coordinator.status == .ready }
         generator.suspendNext = true
         try await waitUntil { generator.pending != nil }
@@ -145,7 +244,7 @@ final class VisualContextCoordinatorTests: XCTestCase {
         let snapshot = CotabbyTestFixtures.focusedInputSnapshot()
         coordinator.refreshContextProvider = { snapshot }
         coordinator.startSessionIfNeeded(for: snapshot, configuration: .local)
-        defer { coordinator.cancel(resetState: true) }
+        defer { coordinator.cancel() }
         try await waitUntil { generator.completedCount >= 2 }
 
         // Idle: the periodic capture stops instead of running every interval.
@@ -169,7 +268,7 @@ final class VisualContextCoordinatorTests: XCTestCase {
         let snapshot = CotabbyTestFixtures.focusedInputSnapshot()
         coordinator.refreshContextProvider = { snapshot }
         coordinator.startSessionIfNeeded(for: snapshot, configuration: .local)
-        defer { coordinator.cancel(resetState: true) }
+        defer { coordinator.cancel() }
         try await waitUntil { generator.completedCount == 1 }
 
         coordinator.noteUserActivity()
@@ -183,8 +282,8 @@ final class VisualContextCoordinatorTests: XCTestCase {
             screenshotContextGenerator: generator, screenRecordingPermissionProvider: { true },
             excerptLifetimeNanoseconds: 80_000_000
         )
-        coordinator.startSessionIfNeeded(for: CotabbyTestFixtures.focusedInputSnapshot())
-        defer { coordinator.cancel(resetState: true) }
+        coordinator.startSessionIfNeeded(for: CotabbyTestFixtures.focusedInputSnapshot(), configuration: .default)
+        defer { coordinator.cancel() }
         try await waitUntil { coordinator.status == .ready }
         try await waitUntil { coordinator.latestExcerpt == nil }
         XCTAssertEqual(coordinator.status, .unavailable("Screen context expired; waiting for a fresh capture."))
@@ -197,7 +296,7 @@ final class VisualContextCoordinatorTests: XCTestCase {
         coordinator.refreshContextProvider = { live }
         generator.suspendNext = true
         coordinator.startSessionIfNeeded(for: live, configuration: .default)
-        defer { coordinator.cancel(resetState: true); generator.pending?.resume(); generator.pending = nil }
+        defer { coordinator.cancel(); generator.pending?.resume(); generator.pending = nil }
         try await waitUntil { generator.pending != nil }
         live = CotabbyTestFixtures.focusedInputSnapshot(focusChangeSequence: 2)
         coordinator.startSessionIfNeeded(for: live, configuration: .default)
@@ -223,7 +322,7 @@ final class VisualContextCoordinatorTests: XCTestCase {
         let generator = StubVisualContextGenerator()
         let coordinator = makeCoordinator(generator)
         let snapshot = CotabbyTestFixtures.focusedInputSnapshot()
-        defer { coordinator.cancel(resetState: true) }
+        defer { coordinator.cancel() }
 
         // Pending duplicate: ignored while the settle delay is still running.
         coordinator.startSessionIfNeeded(for: snapshot, configuration: .local)
@@ -238,10 +337,32 @@ final class VisualContextCoordinatorTests: XCTestCase {
         XCTAssertEqual(generator.contexts.count, 1)
     }
 
+    /// The Claude desktop composer drops its placeholder a keystroke or two into typing. The same
+    /// field and focus session must keep its ready excerpt instead of re-capturing and re-running
+    /// OCR, which also changed the prompt head and forced a full llama re-prefill.
+    func test_placeholderHiddenByTypingKeepsTheReadySession() async throws {
+        let generator = StubVisualContextGenerator()
+        let coordinator = makeCoordinator(generator)
+        let empty = CotabbyTestFixtures.focusedInputSnapshot(precedingText: "", fieldPlaceholder: "Type / for commands.")
+        let typed = CotabbyTestFixtures.focusedInputSnapshot(precedingText: "df", fieldPlaceholder: nil)
+        defer { coordinator.cancel() }
+        coordinator.startSessionIfNeeded(for: empty, configuration: .local)
+        try await waitUntil { coordinator.status == .ready }
+
+        coordinator.startSessionIfNeeded(for: typed, configuration: .local)
+        XCTAssertEqual(coordinator.status, .ready)
+        XCTAssertEqual(
+            coordinator.excerpt(for: FocusedInputContext(snapshot: typed, generation: 2)), "Project agenda and deadline"
+        )
+        // Outlast the 250 ms settle delay: a restart would have captured a second time by now.
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(generator.contexts.count, 1)
+    }
+
     func test_churningFocusOnlyCapturesTheSettledField() async throws {
         let generator = StubVisualContextGenerator()
         let coordinator = makeCoordinator(generator)
-        defer { coordinator.cancel(resetState: true) }
+        defer { coordinator.cancel() }
 
         coordinator.startSessionIfNeeded(for: CotabbyTestFixtures.focusedInputSnapshot(focusChangeSequence: 1), configuration: .local)
         coordinator.startSessionIfNeeded(for: CotabbyTestFixtures.focusedInputSnapshot(focusChangeSequence: 2), configuration: .local)
@@ -255,7 +376,7 @@ final class VisualContextCoordinatorTests: XCTestCase {
         var allowed = false
         let coordinator = makeCoordinator(generator, permission: { allowed })
         let snapshot = CotabbyTestFixtures.focusedInputSnapshot()
-        defer { coordinator.cancel(resetState: true) }
+        defer { coordinator.cancel() }
 
         coordinator.startSessionIfNeeded(for: snapshot, configuration: .local)
         let parked = VisualContextStatus.unavailable(
@@ -271,8 +392,49 @@ final class VisualContextCoordinatorTests: XCTestCase {
         XCTAssertEqual(generator.contexts.count, 1)
     }
 
+    func test_captureBlockedOnPermissionRestartsForTheSameFieldOnceGranted() async throws {
+        // The provider can say "granted" while the capture itself is still refused. That session
+        // is parked like one that launched without permission, so the next start for the same
+        // field retries instead of being coalesced away as a duplicate.
+        let message = "Screen Recording permission is required to capture screenshot context."
+        let generator = StubVisualContextGenerator()
+        generator.error = ScreenshotContextGenerationError.permissionMissing(message)
+        let coordinator = makeCoordinator(generator)
+        let snapshot = CotabbyTestFixtures.focusedInputSnapshot()
+        defer { coordinator.cancel() }
+
+        coordinator.startSessionIfNeeded(for: snapshot, configuration: .local)
+        try await waitUntil { coordinator.status == .unavailable(message) }
+        XCTAssertEqual(generator.contexts.count, 1)
+
+        generator.error = nil
+        coordinator.startSessionIfNeeded(for: snapshot, configuration: .local)
+        try await waitUntil { coordinator.status == .ready }
+        XCTAssertEqual(generator.contexts.count, 2)
+    }
+
+    func test_anUnavailableCaptureIsNotRetriedByARepeatedStartForTheSameField() async throws {
+        let generator = StubVisualContextGenerator()
+        generator.error = ScreenshotContextGenerationError.unavailable("Too little text")
+        let coordinator = makeCoordinator(generator)
+        let snapshot = CotabbyTestFixtures.focusedInputSnapshot()
+        defer { coordinator.cancel() }
+
+        coordinator.startSessionIfNeeded(for: snapshot, configuration: .local)
+        try await waitUntil { coordinator.status == .unavailable("Too little text") }
+
+        generator.error = nil
+        coordinator.startSessionIfNeeded(for: snapshot, configuration: .local)
+        // Longer than the settle delay a restart would need before capturing again.
+        try await Task.sleep(nanoseconds: 400_000_000)
+
+        XCTAssertEqual(generator.contexts.count, 1)
+        XCTAssertEqual(coordinator.status, .unavailable("Too little text"))
+    }
+
     func test_generatorErrorsBecomeSessionStatusWithoutAnExcerpt() async throws {
         let cases: [(ScreenshotContextGenerationError, VisualContextStatus)] = [
+            (.permissionMissing("No permission"), .unavailable("No permission")),
             (.unavailable("Too little text"), .unavailable("Too little text")),
             (.failed("Capture broke"), .failed("Capture broke"))
         ]
@@ -288,7 +450,7 @@ final class VisualContextCoordinatorTests: XCTestCase {
 
             XCTAssertNil(coordinator.latestExcerpt)
             XCTAssertEqual(published.last, expectedStatus)
-            coordinator.cancel(resetState: true)
+            coordinator.cancel()
         }
     }
 
@@ -296,7 +458,7 @@ final class VisualContextCoordinatorTests: XCTestCase {
         let generator = StubVisualContextGenerator()
         let coordinator = makeCoordinator(generator)
         let snapshot = CotabbyTestFixtures.focusedInputSnapshot()
-        defer { coordinator.cancel(resetState: true) }
+        defer { coordinator.cancel() }
         coordinator.startSessionIfNeeded(for: snapshot, configuration: .local)
         try await waitUntil { coordinator.status == .ready }
 
@@ -342,11 +504,11 @@ private final class StubVisualContextGenerator: ScreenshotContextGenerating {
 
     func generateContext(
         for context: FocusedInputSnapshot,
-        configuration: VisualContextConfiguration?,
+        configuration: VisualContextConfiguration,
         onStatusChange: (@MainActor @Sendable (VisualContextStatus) -> Void)?
     ) async throws -> VisualContextExcerpt {
         contexts.append(context)
-        configurations.append(configuration ?? .default)
+        configurations.append(configuration)
         onStatusChange?(.capturing)
         if suspendNext {
             suspendNext = false

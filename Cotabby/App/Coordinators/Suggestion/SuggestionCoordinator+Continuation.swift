@@ -4,28 +4,6 @@ import Foundation
 /// The coordinator owns this short-lived work because it must coordinate the engine, permission
 /// gates, and editor publication. The pure plan owns the hypothetical text; no AX object is kept.
 extension SuggestionCoordinator {
-    /// One coordinator-owned lookahead, retained only until its source word is consumed or invalidated.
-    /// Keeping its plan separate from the live session prevents hypothetical text from entering AX
-    /// reconciliation before the editor has actually published the accepted edit.
-    struct PreparedContinuation {
-        let plan: SuggestionContinuationPlan
-        let sourceSession: ActiveSuggestionSession
-        var text: String?
-        var latency: TimeInterval = 0
-        /// The prefetched completion's confidence, kept for the usage log.
-        var averageLogprob: Double?
-        var awaitingCommit = false
-        /// Set once the exact target published while this request was still running. The
-        /// publication poll stands down at that point, so nothing else will request a prediction
-        /// for later edits: this request must fall back to one if it cannot show its own text.
-        var ownsNextPrediction = false
-
-        func belongs(to session: ActiveSuggestionSession) -> Bool {
-            sourceSession.baseContext == session.baseContext
-                && sourceSession.fullText == session.fullText && sourceSession.kind == session.kind
-        }
-    }
-
     func cancelPreparedContinuation() {
         continuationWorkController.cancelAll()
         preparedContinuation = nil
@@ -58,11 +36,10 @@ extension SuggestionCoordinator {
         // Construct a hypothetical request without materializing it into ContextBuffer: that
         // buffer belongs to observed editor text, and advancing it here would stale the visible word.
         let context = FocusedInputContext(snapshot: plan.requestSnapshot, generation: session.baseContext.generation)
-        let request = withOutcomeFeedback(SuggestionRequestFactory.buildRequest(context: context, settings: settingsSnapshot,
-            configuration: configuration, clipboardContext: pinnedClipboardContext(rawContext: rawContext),
-            visualContextSummary: permissionManager.screenRecordingGranted
-                ? visualContextCoordinator.excerpt(for: session.baseContext) : nil,
-            historyExamples: historyExamples(for: context)).request)
+        // The excerpt is keyed on the observed field, not the hypothetical context built above.
+        let request = withOutcomeFeedback(buildRequest(
+            for: context, rawContext: rawContext, visualContextSummary: screenExcerpt(for: session.baseContext)
+        ).request)
         continuationWorkController.replaceDebouncedWork(delayMilliseconds: 0) { [weak self] workID in
             guard let self else { return }
             await self.awaitCachedGenerationContextResetIfNeeded()
@@ -81,9 +58,10 @@ extension SuggestionCoordinator {
                     self.finishUnavailableContinuation()
                     return
                 }
-                self.preparedContinuation?.text = plan.continuation(from: safeText)
-                self.preparedContinuation?.latency = result.latency
-                self.preparedContinuation?.averageLogprob = result.averageLogprob
+                self.preparedContinuation?.receive(
+                    text: plan.continuation(from: safeText), latency: result.latency,
+                    averageLogprob: result.averageLogprob
+                )
                 self.attachPreparedContinuationOrAwaitPublication()
             } catch {
                 guard self.continuationWorkController.isCurrent(workID) else { return }
@@ -97,12 +75,12 @@ extension SuggestionCoordinator {
     @discardableResult
     func markPreparedContinuationCommitted(after session: ActiveSuggestionSession) -> Bool {
         guard preparedContinuation?.belongs(to: session) == true else { return false }
-        preparedContinuation?.awaitingCommit = true
+        preparedContinuation?.markCommitted()
         return true
     }
 
     private func attachPreparedContinuationOrAwaitPublication() {
-        guard let prepared = preparedContinuation, let text = prepared.text, !text.isEmpty else {
+        guard let prepared = preparedContinuation, let text = prepared.readyText, !text.isEmpty else {
             finishUnavailableContinuation()
             return
         }
@@ -122,7 +100,7 @@ extension SuggestionCoordinator {
             // The first word remains the visible acceptance boundary until the user finishes it.
             // Usually only the hidden buffer changed, so avoid an unnecessary overlay re-layout.
             if extended.remainingText != previousText {
-                state = .ready(text: extended.remainingText, latency: extended.latency)
+                state = .ready
                 reconcileActiveSession(with: focusModel.snapshot)
             }
             return
@@ -137,19 +115,19 @@ extension SuggestionCoordinator {
     /// Exact field and content checks keep hypothetical work out of a different editor or caret.
     @discardableResult
     func usePreparedContinuationIfPossible() -> Bool {
-        guard let prepared = preparedContinuation, prepared.awaitingCommit,
+        guard let prepared = preparedContinuation, prepared.isCommitted,
               let raw = focusModel.snapshot.context,
               currentDisabledReason(focusSnapshot: focusModel.snapshot) == nil,
               preparedTextAdjustment(prepared, for: raw) != nil else { return false }
-        guard let text = prepared.text else {
+        guard case let .ready(text, latency, averageLogprob) = prepared.answer else {
             // The caller (usually the publication poll) stands down for the running request.
-            preparedContinuation?.ownsNextPrediction = true
+            preparedContinuation?.markTargetPublished()
             return true
         }
         // Exact publication has arrived. Retire the acceptance poll before consuming its plan;
         // otherwise a queued poll can see no plan and start a duplicate request while apply waits
         // for presentation. That older callback no longer owns this context transition.
-        hostPublishPollGeneration &+= 1
+        cancelHostPublishPoll()
         cancelPreparedContinuation()
         workController.replaceDebouncedWork(delayMilliseconds: 0) { [weak self] workID in
             guard let self else { return }
@@ -163,7 +141,7 @@ extension SuggestionCoordinator {
             let adjustedText = trimsSpace ? String(text.drop(while: { $0 == " " })) : text
             let context = self.interactionState.materializeContext(from: live)
             await self.apply(result: SuggestionResult(generation: context.generation, rawText: adjustedText,
-                text: adjustedText, latency: prepared.latency, averageLogprob: prepared.averageLogprob), workID: workID)
+                text: adjustedText, latency: latency, averageLogprob: averageLogprob), workID: workID)
         }
         return true
     }
@@ -177,7 +155,7 @@ extension SuggestionCoordinator {
     }
 
     private func finishUnavailableContinuation() {
-        let shouldRefresh = preparedContinuation?.awaitingCommit == true
+        let shouldRefresh = preparedContinuation?.isCommitted == true
         // An owned request saw its target publish, so a different edit now is published text too;
         // waiting for yet another change would end at the correction timeout with no prediction.
         let targetPublished = preparedContinuation.map { prepared in

@@ -1,6 +1,6 @@
 import CoreGraphics
 
-/// Describes one physical display in both coordinate systems Tabby has to bridge.
+/// Describes one physical display in both coordinate systems Cotabby has to bridge.
 ///
 /// Accessibility and CoreGraphics APIs report rectangles in a top-left-origin display space.
 /// AppKit windows use a bottom-left-origin screen space. Keeping both frames together lets the
@@ -8,7 +8,6 @@ import CoreGraphics
 /// fragile union of every connected monitor.
 struct DisplayGeometry: Equatable {
     let appKitFrame: CGRect
-    let visibleFrame: CGRect
     let coreGraphicsBounds: CGRect
     let backingScaleFactor: CGFloat
 }
@@ -19,31 +18,27 @@ struct DisplayGeometry: Equatable {
 /// geometry in. That keeps the math testable for external-monitor arrangements that are awkward
 /// to reproduce in CI, such as a secondary display above the primary display.
 enum DisplayCoordinateConverter {
-    /// Flips a global rect between AppKit space (bottom-left origin) and CoreGraphics /
-    /// ScreenCaptureKit space (top-left origin). Both spaces are anchored on the primary display
-    /// (the one with the menu bar, at the AppKit origin), so the flip is about the primary
-    /// display's height, never the union of all displays: a display reaching above the primary's
-    /// top raises the union's top, and flipping about it moved every capture down by the
-    /// difference. Measured 2026-11-30 with a Sidecar iPad arranged 34pt above a 1117pt built-in
-    /// display: union top 1189, every caret capture 72pt low, on T3 Code's composer toolbar
-    /// instead of its text. The flip is its own inverse.
-    static func flippedGlobalRect(_ rect: CGRect, primaryDisplayHeight: CGFloat) -> CGRect {
-        CGRect(x: rect.minX, y: primaryDisplayHeight - rect.maxY, width: rect.width, height: rect.height)
-    }
-
     static func appKitRect(
         fromCoreGraphicsRect rect: CGRect,
         displays: [DisplayGeometry]
     ) -> CGRect? {
-        guard let display = bestDisplay(
-            for: rect,
-            displays: displays,
-            keyPath: \.coreGraphicsBounds
-        ) else {
+        guard let display = bestDisplay(for: rect, displays: displays) else {
             return nil
         }
 
         return appKitRect(fromCoreGraphicsRect: rect, on: display)
+    }
+
+    /// Flips a rect between AppKit's global space and CoreGraphics' global space; the flip is its
+    /// own inverse.
+    ///
+    /// Both spaces anchor their origin to the primary display (its bottom-left corner in AppKit,
+    /// its top-left in CoreGraphics), so the flip is about the primary display's height alone.
+    /// Flipping about the union of every screen instead is only right while no display reaches
+    /// above the primary's top: with a portrait monitor whose top sat 52pt above it (2026-11-22),
+    /// every pixel capture read 52pt below the text it asked for and found no ink.
+    static func flippedBetweenAppKitAndCoreGraphics(_ rect: CGRect, primaryDisplayHeight: CGFloat) -> CGRect {
+        CGRect(x: rect.minX, y: primaryDisplayHeight - rect.maxY, width: rect.width, height: rect.height)
     }
 
     static func appKitRectsFromPixelRect(
@@ -93,24 +88,18 @@ enum DisplayCoordinateConverter {
         )
     }
 
-    private static func bestDisplay(
-        for rect: CGRect,
-        displays: [DisplayGeometry],
-        keyPath: KeyPath<DisplayGeometry, CGRect>
-    ) -> DisplayGeometry? {
+    /// The display whose CoreGraphics bounds hold the rect's centre, else the one it overlaps most.
+    private static func bestDisplay(for rect: CGRect, displays: [DisplayGeometry]) -> DisplayGeometry? {
         let midpoint = CGPoint(x: rect.midX, y: rect.midY)
 
-        if let containingDisplay = displays.first(where: {
-            $0[keyPath: keyPath].contains(midpoint)
-        }) {
+        if let containingDisplay = displays.first(where: { $0.coreGraphicsBounds.contains(midpoint) }) {
             return containingDisplay
         }
 
         return displays
-            .filter { $0[keyPath: keyPath].intersects(rect) }
+            .filter { $0.coreGraphicsBounds.intersects(rect) }
             .max { lhs, rhs in
-                intersectionArea(lhs[keyPath: keyPath], rect)
-                    < intersectionArea(rhs[keyPath: keyPath], rect)
+                intersectionArea(lhs.coreGraphicsBounds, rect) < intersectionArea(rhs.coreGraphicsBounds, rect)
             }
     }
 

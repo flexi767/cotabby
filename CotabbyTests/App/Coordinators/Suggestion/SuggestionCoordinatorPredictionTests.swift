@@ -18,25 +18,20 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
         rig.coordinator.schedulePrediction()
         XCTAssertEqual(rig.coordinator.state, .debouncing)
 
-        await waitUntil("Suggestion never became ready") {
-            rig.coordinator.state == .ready(text: "world", latency: 0.01)
-        }
+        await waitUntil("Suggestion never became ready") { rig.coordinator.state == .ready }
 
-        guard case let .ready(text, _) = rig.coordinator.state else {
-            return XCTFail("Expected ready state")
-        }
         // The field already ends with a space, so the ghost carries none: `GhostSpaceBoundary`
         // settles that against the live text, and the stub engine's canned " world" (which never
         // went through the normalizer) is corrected here exactly as a real completion would be.
-        XCTAssertEqual(text, "world")
+        XCTAssertEqual(rig.interactionState.activeSession?.remainingText, "world")
+        XCTAssertEqual(rig.interactionState.activeSession?.latency, 0.01)
         XCTAssertEqual(rig.overlayController.shownTexts, ["world"])
         XCTAssertTrue(rig.coordinator.overlayState.isVisible)
         XCTAssertEqual(rig.engine.requests.map(\.prefixText), ["Hello "])
         XCTAssertEqual(rig.coordinator.latestRequestID, rig.engine.requests.first?.requestID)
-        XCTAssertEqual(rig.interactionState.activeSession?.remainingText, "world")
         XCTAssertEqual(rig.coordinator.qualityMetricsStore.counters.shown, 1)
         // The completed round trip feeds the adaptive debounce for this engine only.
-        XCTAssertEqual(rig.coordinator.lastLatencyByEngine, [.llamaOpenSource: 10])
+        XCTAssertEqual(rig.coordinator.engineLatency.lastCompletionMilliseconds, [.llamaOpenSource: 10])
     }
 
     // MARK: - Gates before generation
@@ -54,7 +49,7 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
         XCTAssertEqual(rig.coordinator.state, .disabled("Cotabby is disabled in TestApp."))
         XCTAssertTrue(rig.engine.requests.isEmpty)
         // The hard-disable path tears down the field-scoped OCR session too.
-        XCTAssertEqual(rig.visualContext.cancelCalls, [true])
+        XCTAssertEqual(rig.visualContext.cancelCount, 1)
     }
 
     func test_generate_emptyFieldEndsIdleWithoutCallingTheEngine() async {
@@ -122,7 +117,7 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
 
         rig.coordinator.schedulePrediction()
         await waitUntil("The retry never reached the screen") {
-            rig.coordinator.state == .ready(text: "world", latency: 0.01)
+            rig.coordinator.state == .ready && rig.interactionState.activeSession?.remainingText == "world"
         }
 
         XCTAssertEqual(rig.engine.requests.map(\.retryBannedSeedToken), [nil, 1])
@@ -167,9 +162,10 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
         rig.coordinator.schedulePrediction()
 
         // Synchronous: no debounce, no engine round trip.
-        guard case let .ready(text, latency) = rig.coordinator.state else {
+        guard rig.coordinator.state == .ready, let session = rig.interactionState.activeSession else {
             return XCTFail("Expected the phrase to be ready immediately, got \(rig.coordinator.state)")
         }
+        let (text, latency) = (session.remainingText, session.latency)
         XCTAssertTrue("revised deck tomorrow morning.".hasPrefix(text), text)
         XCTAssertEqual(latency, 0)
         XCTAssertTrue(rig.engine.requests.isEmpty)
@@ -189,9 +185,10 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
 
         rig.coordinator.schedulePrediction()
 
-        guard case let .ready(text, latency) = rig.coordinator.state else {
+        guard rig.coordinator.state == .ready, let session = rig.interactionState.activeSession else {
             return XCTFail("Expected the habit to be ready immediately, got \(rig.coordinator.state)")
         }
+        let (text, latency) = (session.remainingText, session.latency)
         XCTAssertEqual(text, "tomorrow")
         XCTAssertEqual(latency, 0)
         XCTAssertTrue(rig.engine.requests.isEmpty)
@@ -206,9 +203,10 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
 
         rig.coordinator.schedulePrediction()
 
-        guard case let .ready(text, _) = rig.coordinator.state else {
+        guard rig.coordinator.state == .ready, let session = rig.interactionState.activeSession else {
             return XCTFail("Expected the known number at once, got \(rig.coordinator.state)")
         }
+        let text = session.remainingText
         XCTAssertEqual(text, "12 3456", "whole, not trimmed to the word preset")
         XCTAssertTrue(rig.engine.requests.isEmpty)
     }
@@ -238,9 +236,11 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
 
         rig.coordinator.schedulePrediction()
 
-        guard case let .ready(text, latency) = rig.coordinator.state else {
+        guard rig.coordinator.state == .ready, let session = rig.interactionState.activeSession else {
             return XCTFail("Expected the computed amount at once, got \(rig.coordinator.state)")
         }
+        let text = session.remainingText
+        let latency = session.latency
         XCTAssertEqual(text, "151250", "125000 + 21% VAT; six digits, yet not withheld as an invented number")
         XCTAssertEqual(latency, 0)
         XCTAssertTrue(rig.engine.requests.isEmpty)
@@ -273,9 +273,11 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
         publishSnapshot(CotabbyTestFixtures.focusedInputSnapshot(
             elementIdentifier: "email-confirm", precedingText: "", fieldPlaceholder: "Confirm email"), in: rig)
 
-        guard case let .ready(text, latency) = rig.coordinator.state else {
+        guard rig.coordinator.state == .ready, let session = rig.interactionState.activeSession else {
             return XCTFail("Expected the remembered email at once, got \(rig.coordinator.state)")
         }
+        let text = session.remainingText
+        let latency = session.latency
         XCTAssertEqual(text, "Jan.Peeters@example.be")
         XCTAssertEqual(latency, 0)
         XCTAssertTrue(rig.engine.requests.isEmpty)
@@ -330,7 +332,7 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
 
         rig.coordinator.schedulePrediction()
         await waitUntil("Suggestion never became ready") {
-            rig.coordinator.state == .ready(text: "world", latency: 0.01)
+            rig.coordinator.state == .ready && rig.interactionState.activeSession?.remainingText == "world"
         }
         log.finishPending()
         log.waitForPendingWrites()
@@ -392,12 +394,12 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
             result: SuggestionResult(generation: 1, rawText: " late", text: " late", latency: 0.5),
             workID: retiredWorkID
         )
-        await rig.coordinator.applyFailure("late failure", workID: retiredWorkID)
+        rig.coordinator.applyFailure("late failure", workID: retiredWorkID)
 
         XCTAssertEqual(rig.interactionState.activeSession?.remainingText, " world")
         XCTAssertTrue(rig.coordinator.overlayState.isVisible)
         XCTAssertEqual(rig.coordinator.state, .idle)
-        XCTAssertTrue(rig.coordinator.lastLatencyByEngine.isEmpty, "A superseded result must not tune the debounce")
+        XCTAssertTrue(rig.coordinator.engineLatency.lastCompletionMilliseconds.isEmpty, "A superseded result must not tune the debounce")
     }
 
     func test_apply_selectedTextDropsTheSuggestion() async {
@@ -441,9 +443,7 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
         rig.engine.resultProvider = { _ in throw EngineExploded() }
 
         rig.coordinator.schedulePrediction()
-        await waitUntil("Failure never surfaced") {
-            rig.coordinator.state == .failed(EngineExploded().localizedDescription)
-        }
+        await waitUntil("Failure never surfaced") { rig.coordinator.state == .failed }
 
         XCTAssertEqual(rig.overlayController.hideReasons.last, "Overlay hidden because generation failed.")
         XCTAssertNil(rig.interactionState.activeSession)
@@ -540,16 +540,35 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
         XCTAssertEqual(rig.coordinator.state, .disabled("Cotabby is turned off."))
     }
 
-    func test_disablePredictionsPreservingVisualContext_keepsTheOCRSessionAlive() {
+    func test_disablePredictions_preservingVisualContext_keepsTheOCRSessionAlive() {
         let rig = retained(makeCoordinatorRig())
 
-        rig.coordinator.disablePredictionsPreservingVisualContext(reason: "Text is currently selected.")
+        rig.coordinator.disablePredictions(reason: "Text is currently selected.", preservingVisualContext: true)
 
         XCTAssertEqual(rig.coordinator.state, .disabled("Text is currently selected."))
-        XCTAssertTrue(
-            rig.visualContext.cancelCalls.isEmpty,
+        XCTAssertEqual(
+            rig.visualContext.cancelCount,
+            0,
             "Transient disables must not destroy the field-scoped visual-context session"
         )
+    }
+
+    /// Key, scheduling, and reconcile paths disable through `disablePredictions`. For the field's own
+    /// transient state (⌘A selects the composer's text) they must keep its screen context like the
+    /// focus-change path does; the next keystroke used to start a fresh screenshot and OCR.
+    func test_disablePredictions_forTheFieldsOwnSelectionKeepsTheOCRSession() {
+        let rig = retained(makeCoordinatorRig(capability: .blocked("Text is currently selected.")))
+
+        rig.coordinator.schedulePrediction()
+
+        XCTAssertEqual(rig.coordinator.state, .disabled("Text is currently selected."))
+        XCTAssertEqual(rig.visualContext.cancelCount, 0)
+
+        // Without Screen Recording the session has nothing to keep, so the teardown still ends it.
+        let withoutScreenRecording = retained(makeCoordinatorRig(capability: .blocked("Text is currently selected.")))
+        withoutScreenRecording.permissionProvider.screenRecordingGranted = false
+        withoutScreenRecording.coordinator.schedulePrediction()
+        XCTAssertEqual(withoutScreenRecording.visualContext.cancelCount, 1)
     }
 
     // MARK: - Session reconciliation
@@ -573,10 +592,10 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
         _ = rig.interactionState.startSession(fullText: " world", liveContext: context, latency: 0.05)
 
         // The user typed the next three expected characters; the session must advance, not die.
-        setFocusedInput(CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Hello wo"), in: rig)
+        rig.setFocusedInput(CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Hello wo"))
         rig.coordinator.reconcileActiveSession(with: rig.focusProvider.snapshot)
 
-        XCTAssertEqual(rig.coordinator.state, .ready(text: "rld", latency: 0.05))
+        XCTAssertEqual(rig.coordinator.state, .ready)
         XCTAssertEqual(rig.interactionState.activeSession?.remainingText, "rld")
     }
 
@@ -598,7 +617,7 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
         XCTAssertEqual(rig.interactionState.activeSession?.kind, .correction(typoWord: "recieve"))
 
         // Any edit to the trailing word drops the offer; the next prediction re-runs the gate.
-        setFocusedInput(CotabbyTestFixtures.focusedInputSnapshot(precedingText: "I typed recievex"), in: rig)
+        rig.setFocusedInput(CotabbyTestFixtures.focusedInputSnapshot(precedingText: "I typed recievex"))
         rig.coordinator.reconcileActiveSession(with: rig.focusProvider.snapshot)
         XCTAssertNil(rig.interactionState.activeSession)
         XCTAssertFalse(rig.coordinator.overlayState.isVisible)
@@ -680,7 +699,7 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
         XCTAssertNotNil(rig.interactionState.activeSession)
 
         // The host publishes: the same reconcile path clears the sentinel and may settle normally.
-        setFocusedInput(CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Hello world"), in: rig)
+        rig.setFocusedInput(CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Hello world"))
         rig.coordinator.reconcileActiveSession(with: rig.focusProvider.snapshot)
 
         XCTAssertFalse(
@@ -768,13 +787,13 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
         rig.coordinator.disablePredictions(reason: "Cotabby is disabled in TestApp.")
         rig.coordinator.disablePredictions(reason: "Cotabby is disabled in TestApp.")
         XCTAssertEqual(
-            rig.visualContext.cancelCalls,
-            [true],
+            rig.visualContext.cancelCount,
+            1,
             "Every keystroke in a blocked field routes here; the second call must be a no-op"
         )
 
         rig.coordinator.disablePredictions(reason: "Cotabby is turned off.")
-        XCTAssertEqual(rig.visualContext.cancelCalls, [true, true], "A new reason is a real transition")
+        XCTAssertEqual(rig.visualContext.cancelCount, 2, "A new reason is a real transition")
         XCTAssertEqual(rig.coordinator.state, .disabled("Cotabby is turned off."))
         await rig.coordinator.awaitCachedGenerationContextResetIfNeeded()
         XCTAssertEqual(rig.engine.resetCount, 1, "Superseded resets are cancelled; only the newest barrier runs")
@@ -789,7 +808,7 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
 
         XCTAssertNil(rig.interactionState.activeSession)
         XCTAssertFalse(rig.coordinator.overlayState.isVisible)
-        XCTAssertEqual(rig.visualContext.cancelCalls, [true, true])
+        XCTAssertEqual(rig.visualContext.cancelCount, 2)
     }
 
     func test_clearSuggestion_dropsDiagnosticsOnlyWhenAsked() {
@@ -816,24 +835,24 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
         let rig = retained(makeCoordinatorRig())
         rig.coordinator.schedulePrediction()
         let workID = rig.coordinator.currentWorkID
-        rig.coordinator.pendingSpeculativeContext = FocusedInputContext(
+        rig.coordinator.speculativeBet.place(expecting: FocusedInputContext(
             snapshot: rig.focusProvider.snapshot.context!, generation: 1
-        )
+        ))
 
         rig.coordinator.cancelPredictionWork()
 
         XCTAssertNotEqual(rig.coordinator.currentWorkID, workID)
-        XCTAssertNil(rig.coordinator.pendingSpeculativeContext)
+        XCTAssertNil(rig.coordinator.speculativeBet.expected)
     }
 
     func test_hasSuggestionArtifactsToClear_ignoresIdleAndDisabledStates() {
         let rig = retained(makeCoordinatorRig())
-        let cases: [(state: SuggestionDebugState, expected: Bool)] = [
+        let cases: [(state: SuggestionPipelinePhase, expected: Bool)] = [
             (.idle, false),
             (.disabled("off"), false),
             (.debouncing, true),
             (.generating, true),
-            (.failed("boom"), true)
+            (.failed, true)
         ]
         for (state, expected) in cases {
             rig.coordinator.state = state
@@ -902,7 +921,7 @@ final class SuggestionCoordinatorPredictionTests: SuggestionCoordinatorRigTestCa
         XCTAssertNotNil(rig.coordinator.clipboardPrefaceMemo)
 
         let otherApp = CotabbyTestFixtures.focusedInputSnapshot(processIdentifier: 456)
-        setFocusedInput(otherApp, in: rig)
+        rig.setFocusedInput(otherApp)
         rig.coordinator.handleSupportedSnapshot(rig.focusProvider.snapshot)
 
         XCTAssertNil(rig.coordinator.clipboardPrefaceMemo)

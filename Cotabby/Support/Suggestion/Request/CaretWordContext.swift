@@ -37,7 +37,7 @@ nonisolated enum CaretWordContext {
             body.removeLast()
             delimiter = String(last) + delimiter
         }
-        guard !delimiter.isEmpty, let word = CurrentWordExtractor.extract(from: body)?.word,
+        guard !delimiter.isEmpty, let word = CurrentWordExtractor.extract(from: body),
               unfinishedWord(in: body) == word else { return nil }
         return CommittedWord(word: word, delimiter: delimiter)
     }
@@ -46,7 +46,8 @@ nonisolated enum CaretWordContext {
         character == "'" || character == "’" || character == "-"
     }
 
-    private static func isUnspacedScript(_ scalar: Unicode.Scalar) -> Bool {
+    /// Shared with normalization so flattening a line break does not invent spaces in these scripts.
+    static func isUnspacedScript(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.value {
         case 0x0E00...0x0EFF, 0x3040...0x30FF, 0x3400...0x9FFF, 0xAC00...0xD7AF, 0x20000...0x3134F:
             return true

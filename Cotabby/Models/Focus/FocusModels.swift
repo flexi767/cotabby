@@ -19,13 +19,90 @@ nonisolated struct FocusedInputIdentity: Equatable, Sendable {
 /// advances the sequence when it observes navigation; the surface facts also protect consumers
 /// during a direct snapshot refresh. Requests and caches carry this immutable value only in
 /// memory. The full URL distinguishes conversations on one host and is never a prompt field.
+///
+/// The field placeholder is deliberately absent. Hosts show it only while the field is empty, so
+/// its live value flips with the text inside one session; FocusTracker's polling signature
+/// already folds a genuinely different placeholder into a new `focusChangeSequence`.
 nonisolated struct FocusedInputSessionIdentity: Hashable, Sendable {
     let processIdentifier: Int32
     let bundleIdentifier: String
     let focusChangeSequence: UInt64
     let focusedURLString: String?
     let windowTitle: String?
-    let fieldPlaceholder: String?
+
+    init(
+        processIdentifier: Int32,
+        bundleIdentifier: String,
+        focusChangeSequence: UInt64,
+        focusedURLString: String?,
+        windowTitle: String?
+    ) {
+        self.processIdentifier = processIdentifier
+        self.bundleIdentifier = bundleIdentifier
+        self.focusChangeSequence = focusChangeSequence
+        self.focusedURLString = focusedURLString
+        self.windowTitle = Self.identifyingWindowTitle(
+            windowTitle, focusedURLString: focusedURLString, bundleIdentifier: bundleIdentifier
+        )
+    }
+
+    /// The window title only when it is the best conversation signal available. In a browser the
+    /// title is just the tab title, which web apps rewrite on their own: Google Chat alternates it
+    /// with "X messaged you" every ~2s while a notification is unread, and Gmail prefixes unread
+    /// counts. Counting those flashes as navigation tore the suggestion down and restarted screen
+    /// capture every time. A browser field's URL names the conversation when Accessibility exposes
+    /// one (Google Chat's composer sits too deep for the bounded URL climb, so the browser check is
+    /// needed too), and a host that keeps one URL across conversations is still caught by the
+    /// changed-screen-text signal. Native fields outside browsers keep the title as their signal.
+    static func identifyingWindowTitle(
+        _ windowTitle: String?, focusedURLString: String?, bundleIdentifier: String
+    ) -> String? {
+        guard focusedURLString == nil, !BrowserAppDetector.isBrowser(bundleIdentifier: bundleIdentifier) else {
+            return nil
+        }
+        return windowTitle
+    }
+
+    /// True when this identity, read from a live poll, still describes the writing session
+    /// `previous` was captured in.
+    ///
+    /// This is the comparison every consumer of a *live* snapshot must use instead of `==`. The
+    /// process, bundle and focus sequence are Cotabby's own bookkeeping and always known, so they
+    /// must match exactly. The two surface facts are bounded AX reads repeated on every poll,
+    /// each under `AXHelper`'s 50 ms messaging timeout. A host busy processing a burst of synthetic
+    /// keystrokes (Chromium during rapid Tab accepts) times one out, and the fact arrives as nil.
+    /// Nil is an unreadable fact, not a navigation: navigation is one known value replaced by a
+    /// different known value. Reading nil as "changed" tore the active suggestion down mid-burst as
+    /// a "focused field" change, and the next Tab reached the page as a real Tab.
+    func continues(_ previous: FocusedInputSessionIdentity) -> Bool {
+        processIdentifier == previous.processIdentifier
+            && bundleIdentifier == previous.bundleIdentifier
+            && focusChangeSequence == previous.focusChangeSequence
+            && Self.surfaceFactsAgree(focusedURLString, previous.focusedURLString)
+            && Self.surfaceFactsAgree(windowTitle, previous.windowTitle)
+    }
+
+    /// Two reads of one surface fact agree unless both are known and differ. Shared with
+    /// `FocusedInputPollingSignature` so the tracker's navigation signal and the session identity
+    /// consumers rely on cannot drift apart on what an unreadable fact means.
+    static func surfaceFactsAgree(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let lhs, let rhs else { return true }
+        return lhs == rhs
+    }
+
+    /// This identity with each unreadable surface fact filled from `observed`, a read of the same
+    /// session. A session that starts while a fact times out would otherwise keep that nil for its
+    /// whole life, and every exact comparison against a later readable poll would fail. Known facts
+    /// are never overwritten: `continues(_:)` already rejects a known value replaced by another.
+    func filled(from observed: FocusedInputSessionIdentity) -> FocusedInputSessionIdentity {
+        FocusedInputSessionIdentity(
+            processIdentifier: processIdentifier,
+            bundleIdentifier: bundleIdentifier,
+            focusChangeSequence: focusChangeSequence,
+            focusedURLString: focusedURLString ?? observed.focusedURLString,
+            windowTitle: windowTitle ?? observed.windowTitle
+        )
+    }
 }
 
 /// Describes how trustworthy the resolved caret rect is.
@@ -60,7 +137,7 @@ nonisolated enum CaretGeometryQuality: Equatable, Sendable {
         }
     }
 }
-///
+
 /// These are the concrete Accessibility capabilities Cotabby needs before it can safely assist a field.
 /// The key lesson is that "editable role" is not enough; we care about operational capability.
 enum FocusCapabilityRequirement: String, CaseIterable, Equatable {
@@ -358,6 +435,13 @@ nonisolated struct FocusedInputSnapshot: Equatable {
     let observedContentEdges: ObservedContentEdges?
     let precedingText: String
     let trailingText: String
+    /// True when Accessibility answered nothing for the text after the caret, so `trailingText` is
+    /// empty without the field ending at the caret. A Chromium contenteditable answers nothing
+    /// whenever its range text is shorter than the length it reports (see `BlockBreakAlignment`).
+    /// The resolver recovers that text from the value where the two align; otherwise it keeps the
+    /// text empty and sets this, rather than pairing the whole `AXValue` with a caret counted in
+    /// the range space.
+    let trailingTextUnavailable: Bool
     let selection: NSRange
     let isSecure: Bool
 
@@ -365,15 +449,13 @@ nonisolated struct FocusedInputSnapshot: Equatable {
     /// Windsurf terminal, or a browser-hosted web terminal). Set by `FocusSnapshotResolver` from the
     /// focused element's `AXDOMClassList`. Lets the availability gate suppress ghost text in the
     /// terminal without disabling the editor or Copilot chat, which share the same bundle id and so
-    /// can't be separated by the app-level terminal blocklist. The initializer default keeps existing
-    /// call sites compiling unchanged.
+    /// can't be separated by the app-level terminal blocklist.
     let isIntegratedTerminal: Bool
 
     /// True when the resolved field's text is rendered by a web engine rather than a native text
     /// view (see `WebContentFieldDetector`). The caret layout repair keys its trust policy on
     /// this: web-engine caret bounds have known wrong-line pathologies the hidden-layout estimate
     /// may repair, while native AX bounds are ground truth the estimate must never override.
-    /// The initializer default keeps existing call sites compiling unchanged.
     let isWebContentField: Bool
 
     /// Monotonic counter that increments every time polling observes a focused-input identity
@@ -385,7 +467,6 @@ nonisolated struct FocusedInputSnapshot: Equatable {
     ///
     /// This counter gives downstream consumers (especially `VisualContextCoordinator`) a
     /// guaranteed-unique signal that focus actually changed, independent of hash collisions.
-    /// The initializer default of 0 keeps test and legacy call sites compiling without changes.
     let focusChangeSequence: UInt64
 
     /// The page URL, when exposed by a browser/web field or requested by per-site rules. The full
@@ -393,19 +474,16 @@ nonisolated struct FocusedInputSnapshot: Equatable {
     let focusedURLString: String?
 
     /// The host field's own text font/color, resolved once per focused element so ghost text can
-    /// match it. Nil when the host exposes no usable style. The initializer default keeps existing
-    /// call sites compiling unchanged.
+    /// match it. Nil when the host exposes no usable style.
     let resolvedFieldStyle: ResolvedFieldStyle?
 
     /// The focused window's title, refreshed with the snapshot to detect navigation even when
     /// prompt surface conditioning is disabled. It can identify a subject, document or channel.
-    /// Nil when unavailable or the field is secure. The initializer default keeps
-    /// existing call sites compiling unchanged.
+    /// Nil when unavailable or the field is secure.
     let windowTitle: String?
 
     /// The focused field's placeholder text (`AXPlaceholderValue`), read with the window title and
-    /// under the same gating. Nil when absent. The initializer default keeps existing call sites
-    /// compiling unchanged.
+    /// under the same gating. Nil when absent.
     let fieldPlaceholder: String?
 
     /// The field's accessible name (its label, `aria-label`, title) and DOM id, read once per field
@@ -415,8 +493,7 @@ nonisolated struct FocusedInputSnapshot: Equatable {
 
     /// How the host renders text near the caret (measured widths, line box, line pitch), resolved
     /// once per field so the ghost can match the host's typeface and wrap geometry. Nil when the
-    /// host exposes no measurable text geometry. The initializer default keeps existing call sites
-    /// compiling unchanged.
+    /// host exposes no measurable text geometry.
     let hostTextMetrics: HostTextMetrics?
 
     /// On a form with linked amount fields (`VATCounterpartRule`), which field this is and the other
@@ -424,12 +501,9 @@ nonisolated struct FocusedInputSnapshot: Equatable {
     /// compiling unchanged.
     let formCounterpart: FormCounterpartReading?
 
-    /// Explicit initializer keeps `focusChangeSequence` immutable while preserving the old
-    /// memberwise-call ergonomics for tests that do not care about focus identity.
-    ///
-    /// Swift omits `let` properties with inline defaults from the synthesized memberwise
-    /// initializer. Writing the initializer ourselves gives production code a way to pass the real
-    /// focus sequence, and keeps existing call sites working through the default value.
+    /// Written out because a synthesized memberwise initializer gives `let` properties no defaults:
+    /// the defaults here let tests and fixtures that do not care about focus identity, styling or
+    /// host metrics leave them out, while every property stays immutable.
     init(
         applicationName: String,
         bundleIdentifier: String,
@@ -445,6 +519,7 @@ nonisolated struct FocusedInputSnapshot: Equatable {
         observedContentEdges: ObservedContentEdges? = nil,
         precedingText: String,
         trailingText: String,
+        trailingTextUnavailable: Bool = false,
         selection: NSRange,
         isSecure: Bool,
         isIntegratedTerminal: Bool = false,
@@ -473,6 +548,7 @@ nonisolated struct FocusedInputSnapshot: Equatable {
         self.observedContentEdges = observedContentEdges
         self.precedingText = precedingText
         self.trailingText = trailingText
+        self.trailingTextUnavailable = trailingTextUnavailable
         self.selection = selection
         self.isSecure = isSecure
         self.isIntegratedTerminal = isIntegratedTerminal
@@ -505,12 +581,17 @@ nonisolated struct FocusedInputSnapshot: Equatable {
         FocusedInputSessionIdentity(
             processIdentifier: processIdentifier, bundleIdentifier: bundleIdentifier,
             focusChangeSequence: focusChangeSequence, focusedURLString: focusedURLString,
-            windowTitle: windowTitle, fieldPlaceholder: fieldPlaceholder
+            windowTitle: windowTitle
         )
     }
 
     /// Focus capture keeps at most this many UTF-16 units on each side of the caret. Longer text
     /// before the caret arrives as a window whose front slides with every edit.
+    ///
+    /// The prompt builder uses a much smaller suffix of `precedingText`, and autocomplete only needs
+    /// a short trailing window for normalization. Keeping the snapshot bounded prevents a large
+    /// editor buffer from flowing through equality checks, Combine publishes, and stale-result
+    /// signatures on every AX refresh.
     nonisolated static let textWindowUTF16 = 4096
 
     /// True when capture may have cut the start of `precedingText` to fit that window.
@@ -518,9 +599,13 @@ nonisolated struct FocusedInputSnapshot: Equatable {
         precedingText.utf16.count >= Self.textWindowUTF16
     }
 
-    /// The signature lets later pipeline stages detect whether a completion result is stale.
-    /// This is the same idea you would use in a React app with a derived cache key.
-    /// Content-only fingerprint for staleness detection. Deliberately excludes `elementIdentifier`
+    /// True when capture may have cut the end of `trailingText` to fit that window, or could not
+    /// read it at all.
+    nonisolated var trailingTextMayBeTruncated: Bool {
+        trailingTextUnavailable || trailingText.utf16.count >= Self.textWindowUTF16
+    }
+
+    /// Content-only fingerprint that lets later pipeline stages detect a stale completion. Deliberately excludes `elementIdentifier`
     /// because Chrome recycles AX node tokens between observations, making `CFHash`-based identity unstable.
     /// Session identity is checked separately; text and selection detect edits within that session.
     var contentSignature: String {
@@ -547,26 +632,6 @@ struct FocusSnapshot: Equatable {
         capability: .unsupported("No focused text input"),
         context: nil
     )
-
-    /// Returns the app identity that user-facing controls should target.
-    ///
-    /// Opening Cotabby's menu bar window can briefly make Cotabby the focused app. Treating Cotabby's own
-    /// bundle identifier as ineligible protects the invariant that "Enable in X" continues to refer
-    /// to the user's last real work app, not the helper UI they opened to change the setting.
-    func externalApplicationIdentity(
-        ignoredBundleIdentifier: String?
-    ) -> FocusedApplicationIdentity? {
-        guard let bundleIdentifier,
-              bundleIdentifier != ignoredBundleIdentifier
-        else {
-            return nil
-        }
-
-        return FocusedApplicationIdentity(
-            applicationName: applicationName,
-            bundleIdentifier: bundleIdentifier
-        )
-    }
 }
 
 /// Debug-only signal that one focus polling pass completed.
@@ -580,18 +645,8 @@ struct FocusPollingEvent: Equatable {
     let didChangeFocusedInput: Bool
     let applicationName: String
     let capabilitySummary: String
-    let occurredAt: Date
 
     var changeSummary: String {
         didChangeFocusedInput ? "changed" : "unchanged"
     }
-}
-
-/// Minimal identity for the last non-Cotabby application the user was working in.
-///
-/// The menu bar panel can steal focus when opened, so UI controls that target "the current app"
-/// need a stable application identity that does not immediately collapse to Cotabby's own process.
-struct FocusedApplicationIdentity: Equatable {
-    let applicationName: String
-    let bundleIdentifier: String
 }

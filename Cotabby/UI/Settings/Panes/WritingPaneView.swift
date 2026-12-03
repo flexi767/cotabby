@@ -1,9 +1,9 @@
 import SwiftUI
 
 /// File overview:
-/// "Writing" detail pane of the redesigned Settings window. Owns how the completion reads:
-/// preferred length, profile (display name), preferred response languages, and the user's custom
-/// style rules.
+/// "Writing" detail pane. Owns how the completion reads: preferred length, what an accept inserts
+/// beyond the word, typo handling and the word dictionaries, the profile (display name), preferred
+/// response languages, and the user's custom style rules.
 struct WritingPaneView: View {
     @ObservedObject var suggestionSettings: SuggestionSettingsModel
 
@@ -12,9 +12,9 @@ struct WritingPaneView: View {
             Section("Length") {
                 Picker(selection: lengthChoiceBinding) {
                     ForEach(SuggestionWordCountPreset.allCases) { preset in
-                        Text(preset.displayLabel).tag(LengthChoice.preset(preset))
+                        Text(preset.displayLabel).tag(SuggestionLengthChoice.preset(preset))
                     }
-                    Text("Custom range…").tag(LengthChoice.custom)
+                    Text("Custom range…").tag(SuggestionLengthChoice.custom)
                 } label: {
                     SettingsRowLabel(
                         title: "Length",
@@ -28,9 +28,8 @@ struct WritingPaneView: View {
                 // Min and Max are editable while Custom is active: type a value or nudge it with the
                 // arrows. Both rows commit through `setCustomWordCountRange`, which clamps to
                 // [minimumWord, maximumWord] and keeps Max >= Min, so neither a typed nor a stepped
-                // value can leave the sensible range. Stacked as their own rows (rather than the old
-                // side-by-side steppers) so each reads as one editable field. Shown only in Custom so
-                // the curated picker stays the common path.
+                // value can leave the sensible range. Stacked as their own rows so each reads as one
+                // editable field. Shown only in Custom so the curated picker stays the common path.
                 if suggestionSettings.isUsingCustomWordCountRange {
                     LabeledContent("Minimum") {
                         wordCountField(value: customLowBinding, label: "Minimum word count")
@@ -49,7 +48,7 @@ struct WritingPaneView: View {
             // What an accept inserts beyond the bare word. These shape the written output, so they sit
             // with Writing rather than General; the accept keys themselves live in the Shortcuts pane.
             Section("Acceptance") {
-                Toggle(isOn: autoAcceptTrailingPunctuationBinding) {
+                Toggle(isOn: suggestionSettings.binding(\.autoAcceptTrailingPunctuation) { $0.setAutoAcceptTrailingPunctuation($1) }) {
                     SettingsRowLabel(
                         title: "Accept Punctuation With Word",
                         description: "When you accept a word, also accept the punctuation that follows it " +
@@ -59,7 +58,7 @@ struct WritingPaneView: View {
                 }
                 .settingsItem(.acceptPunctuation)
 
-                Toggle(isOn: addSpaceAfterAcceptBinding) {
+                Toggle(isOn: suggestionSettings.binding(\.addSpaceAfterAccept) { $0.setAddSpaceAfterAccept($1) }) {
                     SettingsRowLabel(
                         title: "Add Space After Accepting",
                         description: "When accepting a suggestion finishes a word, also add a space so you can " +
@@ -70,17 +69,13 @@ struct WritingPaneView: View {
                 .settingsItem(.addSpaceAfterAccept)
             }
 
-            // Typo handling is a dependency chain, so the UI discloses it progressively rather than
-            // showing every control at once. The master gate ("Hide Suggestions on Typo") detects
-            // misspellings; the correction actions only function while it is on; the dictionaries
-            // only matter once an action can consume them. Revealing each level when it becomes
-            // relevant — instead of dimming dependents in place — makes the hierarchy unmistakable:
-            // turning the gate off removes the controls that depend on it. This is the established
-            // master/dependent idiom in this app (see `EmojiPaneView`). The earlier flat layout put
-            // all three toggles at the same visual level, so it was not obvious the gate governed the
-            // other two.
+            // Typo handling is a dependency chain, so the UI discloses it progressively: the master
+            // gate ("Hide Suggestions on Typo") detects misspellings, and the correction actions only
+            // function while it is on. Revealing the actions only while they can act, instead of
+            // dimming them in place, makes the hierarchy unmistakable: turning the gate off removes
+            // the controls that depend on it, the same master/dependent idiom `EmojiPaneView` uses.
             Section("Typos") {
-                Toggle(isOn: suppressCompletionsOnTypoBinding) {
+                Toggle(isOn: suggestionSettings.binding(\.suppressCompletionsOnTypo) { $0.setSuppressCompletionsOnTypo($1) }) {
                     SettingsRowLabel(
                         title: "Hide Suggestions on Typo",
                         description: "Pauses normal completions when a finished word looks misspelled. " +
@@ -93,7 +88,7 @@ struct WritingPaneView: View {
 
             if suggestionSettings.suppressCompletionsOnTypo {
                 Section("Corrections") {
-                    Toggle(isOn: offerTypoCorrectionsBinding) {
+                    Toggle(isOn: suggestionSettings.binding(\.offerTypoCorrections) { $0.setOfferTypoCorrections($1) }) {
                         SettingsRowLabel(
                             title: "Offer Corrections on Typo",
                             description: "After you finish a word, shows a green replacement you can apply with your accept key.",
@@ -102,7 +97,7 @@ struct WritingPaneView: View {
                     }
                     .settingsItem(.offerTypoCorrections)
 
-                    Toggle(isOn: automaticallyFixTyposBinding) {
+                    Toggle(isOn: suggestionSettings.binding(\.automaticallyFixTypos) { $0.setAutomaticallyFixTypos($1) }) {
                         SettingsRowLabel(
                             title: "Automatically Fix Typos",
                             description: "After you press Space, replaces a misspelled word without requiring your accept key.",
@@ -137,10 +132,10 @@ struct WritingPaneView: View {
                         Text("Name")
                             .font(.system(size: 13, weight: .medium))
 
-                        TextField("What should Cotabby call you?", text: Binding(
-                            get: { suggestionSettings.userName },
-                            set: { suggestionSettings.setUserName($0) }
-                        ))
+                        TextField(
+                            "What should Cotabby call you?",
+                            text: suggestionSettings.binding(\.userName) { $0.setUserName($1) }
+                        )
                         .textFieldStyle(.roundedBorder)
                     }
                 }
@@ -168,63 +163,8 @@ struct WritingPaneView: View {
         }
     }
 
-    private var autoAcceptTrailingPunctuationBinding: Binding<Bool> {
-        Binding(
-            get: { suggestionSettings.autoAcceptTrailingPunctuation },
-            set: { suggestionSettings.setAutoAcceptTrailingPunctuation($0) }
-        )
-    }
-
-    private var addSpaceAfterAcceptBinding: Binding<Bool> {
-        Binding(
-            get: { suggestionSettings.addSpaceAfterAccept },
-            set: { suggestionSettings.setAddSpaceAfterAccept($0) }
-        )
-    }
-
-    private var suppressCompletionsOnTypoBinding: Binding<Bool> {
-        Binding(
-            get: { suggestionSettings.suppressCompletionsOnTypo },
-            set: { suggestionSettings.setSuppressCompletionsOnTypo($0) }
-        )
-    }
-
-    private var offerTypoCorrectionsBinding: Binding<Bool> {
-        Binding(
-            get: { suggestionSettings.offerTypoCorrections },
-            set: { suggestionSettings.setOfferTypoCorrections($0) }
-        )
-    }
-
-    private var automaticallyFixTyposBinding: Binding<Bool> {
-        Binding(
-            get: { suggestionSettings.automaticallyFixTypos },
-            set: { suggestionSettings.setAutomaticallyFixTypos($0) }
-        )
-    }
-
-    private enum LengthChoice: Hashable {
-        case preset(SuggestionWordCountPreset)
-        case custom
-    }
-
-    private var lengthChoiceBinding: Binding<LengthChoice> {
-        Binding(
-            get: {
-                suggestionSettings.isUsingCustomWordCountRange
-                    ? .custom
-                    : .preset(suggestionSettings.selectedWordCountPreset)
-            },
-            set: { choice in
-                switch choice {
-                case let .preset(preset):
-                    suggestionSettings.setUsingCustomWordCountRange(false)
-                    suggestionSettings.selectWordCountPreset(preset)
-                case .custom:
-                    suggestionSettings.setUsingCustomWordCountRange(true)
-                }
-            }
-        )
+    private var lengthChoiceBinding: Binding<SuggestionLengthChoice> {
+        suggestionSettings.binding(\.lengthChoice) { $0.selectLengthChoice($1) }
     }
 
     /// A compact "type or step" control: a right-aligned numeric field paired with up/down arrows,

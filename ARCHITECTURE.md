@@ -142,12 +142,8 @@ and cohesive mutable sub-state to smaller boundaries:
   pure permission, settings, focus, and runtime gates.
 - [SuggestionRequestFactory.swift](Cotabby/Support/Suggestion/Request/SuggestionRequestFactory.swift): pure bounded
   request construction and the selected backend's developer-debug prompt payload. Nothing is generated
-  with the caret inside a token ([CaretTokenPosition.swift](Cotabby/Support/Suggestion/Request/CaretTokenPosition.swift)),
-  and on the llama path a request made mid-word is anchored at the word boundary
-  ([WordBoundaryAnchorPolicy.swift](Cotabby/Support/Suggestion/Request/WordBoundaryAnchorPolicy.swift)): the partial
-  word leaves the prompt (so its last token is a whole word) and the engine is handed the boundary whitespace plus the
-  typed letters as a required prefix it masks every inconsistent token against, so the model finishes the word the
-  user started; the normalizer shows only the untyped remainder. The word-count preset also bounds the result
+  with the caret inside a token ([CaretTokenPosition.swift](Cotabby/Support/Suggestion/Request/CaretTokenPosition.swift)).
+  The word-count preset also bounds the result
   ([SuggestionLengthPolicy.swift](Cotabby/Support/Suggestion/Output/SuggestionLengthPolicy.swift) trims to the
   preset's upper bound at a clause boundary; the decoder's sentence stop waits for its lower bound).
 - [SuggestionWorkController.swift](Cotabby/Services/Suggestion/State/SuggestionWorkController.swift):
@@ -205,6 +201,11 @@ Tab is the way from To to Subject to body there, not an accept; and single-line 
 verification fields, [CredentialFieldDetector.swift](Cotabby/Support/Accessibility/CredentialFieldDetector.swift):
 a completion there is a guess at the user's identity), bounds
 text on both sides of the caret, resolves the focused process, and publishes stable domain values.
+A field's secure verdict is re-judged from its role pair on every poll (a page can switch one input
+to `type=password` in place) and stays set for the rest of the focus session once seen; only the
+label probes behind it are cached. Labels count as secret in several languages and for non-password
+secrets such as API keys and recovery phrases
+([SecureFieldDetector.swift](Cotabby/Support/Accessibility/SecureFieldDetector.swift)).
 Chromium/Electron require accessibility priming, cursor hit-test recovery, and out-of-process iframe
 handling. All fallbacks are revalidated and yield to a valid system-focused element.
 
@@ -236,8 +237,9 @@ counts Cotabby-generated events so insertion does not re-enter the typing pipeli
 [SuggestionInserter.swift](Cotabby/Services/Suggestion/SuggestionInserter.swift) normally posts short
 Unicode key events without touching the clipboard. Active IME composition uses a clipboard paste
 commit. A default-off policy can also paste long or multiline chunks. Paste tries the target app's
-Accessibility Paste menu item before synthetic Command-V and restores every pasteboard representation
-unless newer user clipboard activity wins.
+Accessibility Paste menu item before synthetic Command-V and restores every pasteboard representation,
+in order, unless newer user clipboard activity wins. The completion it pastes carries the transient and
+concealed markers so clipboard managers skip it.
 
 Replacement sessions delete their validated literal run before inserting correction, emoji, or macro
 text. Posting events is not treated as proof of success; the later AX snapshot is reconciled.
@@ -303,6 +305,10 @@ the setup. Both were doubled together after the recall eval showed facts stated 
 tokens before the caret were invisible to the model.
 The request window and section allocator preserve the prefix's spaces, line breaks, and indentation.
 Multiline output cleanup also preserves the leading space needed to join a new word at the caret.
+Single-line cleanup preserves a removed leading newline as a word separator where the existing
+spacing rules require one, before a word, an opening bracket or quote, or a symbol, but never
+before attaching punctuation or between recognized spaceless-script characters. Output without a
+leading newline keeps its original word boundary.
 Bounded right-of-caret text is descriptive reference material before the prefix, not invented
 fill-in-the-middle control tokens. This added suffix section is local-only: the endpoint renderer
 does not receive it. Optional user-authored notes retain their existing budgets and settings; no
@@ -348,8 +354,9 @@ the host's pixels (Screen Recording) and are asynchronous:
 
 [PermissionManager.swift](Cotabby/Services/Permission/PermissionManager.swift) tracks:
 
-- Accessibility: required for focus, text, capability, geometry, and insertion validation.
-- Input Monitoring: required for global keyboard observation and acceptance interception.
+- Accessibility: required for focus, text, capability, geometry, and insertion validation, and for
+  the global keyboard event taps (observation and acceptance interception). An Accessibility-trusted
+  process may create both listen-only and active taps, so Cotabby does not request Input Monitoring.
 - Screen Recording: optional, used only for screenshot-derived context.
 
 Context sources are independently enabled and bounded: recent AX prefix/trailing text, surface
@@ -364,7 +371,9 @@ continuation suite because averaging the two lets fluent prose hide a total fail
 
 [ClipboardContextProvider.swift](Cotabby/Services/Context/ClipboardContextProvider.swift) reads a
 fresh bounded value at request time rather than recording clipboard history. Relevance and distillation
-policies drop unrelated or excessive content.
+policies drop unrelated or excessive content. A copy marked concealed, transient, or auto-generated (the
+nspasteboard.org markers password managers set) is never read, and secret-shaped spans are redacted before
+sanitizing ([ClipboardPrivacyPolicy.swift](Cotabby/Support/Context/ClipboardPrivacyPolicy.swift)).
 
 Visual context is one field-scoped session:
 
@@ -372,6 +381,7 @@ Visual context is one field-scoped session:
 VisualContextCoordinator
   -> WindowScreenshotService (local: focused window; endpoint: original field crop)
   -> ScreenTextExtractor (Vision OCR + line confidence)
+  -> FocusedFieldScreenRegion (drop the field's own lines; field pixels never miss the OCR cache)
   -> OCRTextHygiene
   -> VisualContextExcerptSelector (local: proximity, deduplication, reading order)
   -> bounded sanitized excerpt
@@ -383,8 +393,11 @@ artifacts exist only under the explicit debug launch mode.
 
 Local engines refresh context three seconds after the previous capture finishes, while generation
 continues using the last ready excerpt. Every refresh rechecks focus, permissions and eligibility;
-unchanged pixels reuse OCR and unchanged excerpts do not trigger generation. Local selection admits
-up to 4,000 characters, additionally constrained by estimated-token budgets and caret-prefix priority.
+unchanged pixels reuse OCR and unchanged excerpts do not trigger generation. The focused field's own
+pixels and OCR lines do not count, so typing alone keeps the excerpt and the llama prompt head
+unchanged, and VisualContextExcerptStability keeps the excerpt in use when a refresh differs only by
+OCR jitter. Local selection admits up to 4,000 characters, additionally constrained by estimated-token
+budgets and caret-prefix priority.
 The endpoint retains its original crop, focus-only lifecycle, 1,500-character excerpt and 500-character
 prompt section. Increasing local context does not opt users into broader network transmission.
 Local excerpts use confidence/line hygiene without the legacy English token whitelist, preserving
@@ -445,9 +458,10 @@ Inline ghost text is built to occupy the pixels the accepted text will occupy:
   keeps is then fitted to the host's glyph positions alone, the chosen face rendered once and
   stretched about the caret (`advanceFitted`): shape scoring picked Chrome's 18px Georgia at
   18.054, a ghost two device pixels long by a line's end, while the positions put it at 18. An
-  Electron host's own bundled faces join the candidates
+  allowlisted Electron host's own bundled faces join the candidates
   ([HostBundledFontRegistry.swift](Cotabby/Services/Presentation/HostBundledFontRegistry.swift)
-  registers its TrueType/OpenType files for this process alone), which is how Claude's composer
+  checks the host's code signature, as `HostFontRegistry` does, then registers its TrueType/OpenType
+  files for this process alone), which is how Claude's composer
   can be drawn in Anthropic Sans rather than a stand-in. The calibrator
   keeps one record per field, replaced only when a later strip's winner beats the recorded face on
   that same strip; scores from different strips are not comparable. A reported size stands when the
@@ -501,7 +515,12 @@ focus change or incompatible input. They do not call a language model.
 [SettingsCoordinator.swift](Cotabby/App/Coordinators/SettingsCoordinator.swift) and
 [WelcomeCoordinator.swift](Cotabby/App/Coordinators/WelcomeCoordinator.swift) own app-lifetime AppKit
 windows hosting SwiftUI content. Settings and onboarding observe the shared graph. Hiding the menu bar
-icon retains a recovery path to Settings.
+icon retains a recovery path to Settings. Cotabby launches as an agent app (`LSUIElement`), and
+`SettingsCoordinator` switches the process to `.regular` while Settings is open (Dock tile and
+Command-Tab entry, per `SettingsActivationPolicy`) and back to `.accessory` when it closes.
+While `.regular`, the app menu's standard "Settings…" (⌘,) item comes from a `CommandGroup` in
+`CotabbyApp` that calls the same `showSettings()`; there is no SwiftUI `Settings` scene. Reopen
+handling (Dock click, relaunch) is decided by `MenuBarRecoveryPolicy.reopenAction`.
 
 ## Concurrency and Reliability Rules
 

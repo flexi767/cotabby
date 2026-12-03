@@ -1,7 +1,6 @@
 import AppKit
 import Foundation
 import Logging
-import ScreenCaptureKit
 
 /// File overview:
 /// Measures the caret's line and x inside a union-framed paragraph from the host's own pixels.
@@ -65,7 +64,7 @@ final class PixelCaretLocator {
         var font: NSFont?
         /// Whether a fresh capture for this request feeds its field's advance fit (see
         /// `HostAdvanceFit`): set by the caller for a web field that reports no size, in a face its
-        /// pixels named or, in a single-line field, its stand-in (`OverlayController.takesHostAdvance`).
+        /// pixels named or in its stand-in (`HostTypefaceResolver.takesHostAdvance`).
         var recordsAdvance = false
         /// True when text follows the caret on its line, so the caret is not where the line's ink
         /// ends: it is found among the painted lines from the text before it (see
@@ -77,6 +76,9 @@ final class PixelCaretLocator {
         /// Host advance the field's fit must span before it is adopted: `HostAdvanceFit.minimumSpan`
         /// for a paragraph's line, `singleLineMinimumSpan` for a single-line field's shorter text.
         var advanceFitMinimumSpan: CGFloat = HostAdvanceFit.minimumSpan
+        /// How far below `font`'s size the field's fit may land: `HostAdvanceFit.maximumDeviation`,
+        /// or `caretBoxGuessMaximumShrink` while that size is only a guess from the caret's box.
+        var advanceFitMaximumShrink: CGFloat = HostAdvanceFit.maximumDeviation
 
         /// Identifies the run (field, left edge, top and height) independently of its text and
         /// width: a one-line run's frame widens as the host catches up with the typing, while a
@@ -161,15 +163,56 @@ final class PixelCaretLocator {
     /// suggestion's length stays under a pixel and over a paragraph would not.
     static let maximumExtrapolatedCharacters = 48
 
-    private var cache: [String: Measurement] = [:]
-    private var cacheOrder: [String] = []
-    private var failures: Set<String> = []
+    /// What the locator can say about a request before any capture is started for it.
+    enum Status {
+        /// Nothing is known: a capture has to be asked for.
+        case unknown
+        /// A capture for it is in flight; `locate` joins it.
+        case capturing
+        case measured(Measurement)
+        /// Its capture already failed once. Callers take their fallback at once instead of holding
+        /// a presentation for a capture that will not help.
+        case failed
+
+        var measurement: Measurement? {
+            if case .measured(let measurement) = self { return measurement }
+            return nil
+        }
+    }
+
+    /// Where a request without a cached measurement stands. A request is waiting on its capture or
+    /// has failed, never both, so the two are one entry per key; a measured request leaves this
+    /// table for `cache`.
+    private enum Unresolved {
+        /// The capture is in flight; these are the callers waiting on it.
+        case capturing([@MainActor (Measurement?) -> Void])
+        case failed
+    }
+
+    /// Why a capture produced no caret; the labels are the `reason` log field.
+    private nonisolated enum Failure: Error {
+        /// ScreenCaptureKit refused or returned nothing.
+        case capture(String)
+        /// The captured region held no line of ink.
+        case noInk
+        /// Ink was found, but no caret consistent with the run's frame.
+        case geometry
+
+        var label: String {
+            switch self {
+            case .capture(let description): return "capture: \(description)"
+            case .noInk: return "no-ink"
+            case .geometry: return "geometry"
+            }
+        }
+    }
+
+    private var cache = BoundedCache<String, Measurement>(limit: PixelCaretLocator.cacheLimit)
+    private var unresolved: [String: Unresolved] = [:]
     /// The latest capture per run, the base every extrapolation on that run starts from (never an
     /// extrapolation itself, so their error does not compound).
-    private var latestCaptures: [String: (request: Request, measurement: Measurement)] = [:]
-    private var latestCaptureOrder: [String] = []
-    private var inFlight: [String: [@MainActor (Measurement?) -> Void]] = [:]
-    private var shareableContent: SCShareableContent?
+    private var latestCaptures = BoundedCache<String, (request: Request, measurement: Measurement)>(limit: PixelCaretLocator.cacheLimit)
+    private let pixelCapture = HostPixelCapture()
 
     // Xcode 26.0-26.3 emits an isolated deinit for a stored-property @MainActor class whose
     // teardown double-frees when a test-scoped instance deallocates ("pointer being freed was not
@@ -184,14 +227,16 @@ final class PixelCaretLocator {
         self.permissionCheck = permissionCheck
     }
 
-    func cachedMeasurement(for request: Request) -> Measurement? {
-        cache[request.cacheKey]
-    }
-
-    /// True when this request already failed once; callers then take their fallback immediately
-    /// instead of holding a presentation for a capture that will not help.
-    func hasFailed(_ request: Request) -> Bool {
-        failures.contains(request.cacheKey)
+    func status(of request: Request) -> Status {
+        let key = request.cacheKey
+        if let measurement = cache[key] {
+            return .measured(measurement)
+        }
+        switch unresolved[key] {
+        case .capturing?: return .capturing
+        case .failed?: return .failed
+        case nil: return .unknown
+        }
     }
 
     /// The caret for a paragraph typed further since the run's latest capture, without a new
@@ -206,7 +251,12 @@ final class PixelCaretLocator {
     func extrapolatedMeasurement(for request: Request) -> Measurement? {
         guard let base = latestCaptures[request.captureKey],
               let measurement = Self.extrapolated(from: base, for: request) else { return nil }
-        store(measurement, for: request.cacheKey)
+        // A carried-forward caret answers a request whose own capture failed; one still in flight
+        // keeps its listeners and overwrites this when it lands.
+        if case .failed? = unresolved[request.cacheKey] {
+            unresolved[request.cacheKey] = nil
+        }
+        cache.insert(measurement, for: request.cacheKey)
         Self.logExtrapolation(measurement, base: base.request, request: request)
         return measurement
     }
@@ -254,54 +304,74 @@ final class PixelCaretLocator {
             completion(cached)
             return
         }
-        if inFlight[key] != nil {
-            inFlight[key]?.append(completion)
+        if case .capturing(var listeners)? = unresolved[key] {
+            listeners.append(completion)
+            unresolved[key] = .capturing(listeners)
             return
         }
         guard permissionCheck(), request.runFrame.width > 8, request.runFrame.height > 4 else {
-            failures.insert(key)
+            unresolved[key] = .failed
             completion(nil)
             return
         }
-        inFlight[key] = [completion]
-        let requested = request.captureRegion
+        unresolved[key] = .capturing([completion])
         Task { @MainActor [weak self] in
             guard let self else { return }
             let started = Date()
-            var measurement: Measurement?
-            var failure = "capture"
-            do {
-                // The region is snapped to whole pixels before capture (see the calibrator: a
-                // fractional edge makes ScreenCaptureKit resample and blur the glyphs), and the
-                // rows and columns map back through the rect that was really captured.
-                let (captured, region) = try await self.capture(requested)
-                let analysis = await Task.detached(priority: .userInitiated) {
-                    InkCaretAnalyzer.measure(captured.bitmap)
-                }.value
-                if let analysis {
-                    measurement = Self.measurement(from: analysis, scale: captured.scale, region: region, request: request)
-                    failure = measurement == nil ? "geometry" : ""
+            let outcome = await self.capturedCaret(for: request)
+            self.finishCapture(of: request, outcome: outcome, started: started)
+        }
+    }
+
+    /// Captures the request's region and reads the caret out of it.
+    private func capturedCaret(for request: Request) async -> Result<Measurement, Failure> {
+        do {
+            // Rows and columns map back through the region that was really captured, which
+            // is the requested one snapped to whole pixels (see `HostPixelCapture.capture`).
+            let captured = try await pixelCapture.capture(request.captureRegion)
+            let analysis = await Task.detached(priority: .userInitiated) {
+                InkCaretAnalyzer.measure(captured.bitmap)
+            }.value
+            let outcome: Result<Measurement, Failure>
+            if let analysis {
+                if let measurement = Self.measurement(
+                    from: analysis, scale: captured.scale, region: captured.region, request: request
+                ) {
+                    outcome = .success(measurement)
                 } else {
-                    failure = "no-ink"
+                    outcome = .failure(.geometry)
                 }
-                if Self.dumpsCaptures {
-                    Self.dumpCapture(captured, region: region, request: request, analysis: analysis, measurement: measurement)
-                }
-            } catch {
-                failure = "capture: \(error.localizedDescription)"
-            }
-            let listeners = self.inFlight.removeValue(forKey: key) ?? []
-            if let measurement {
-                self.store(measurement, for: key)
-                self.recordLatestCapture(measurement, for: request)
-                self.onFreshCapture?(request, measurement)
             } else {
-                self.failures.insert(key)
+                outcome = .failure(.noInk)
             }
-            Self.log(measurement, failure: failure, request: request, elapsedMilliseconds: Int(Date().timeIntervalSince(started) * 1000))
-            for listener in listeners {
-                listener(measurement)
+            if HostPixelCapture.dumpsCaptures {
+                Self.dumpCapture(captured, request: request, analysis: analysis, outcome: outcome)
             }
+            return outcome
+        } catch {
+            return .failure(.capture(error.localizedDescription))
+        }
+    }
+
+    /// Records what a capture found and answers everyone who was waiting on it.
+    private func finishCapture(of request: Request, outcome: Result<Measurement, Failure>, started: Date) {
+        let key = request.cacheKey
+        var listeners: [@MainActor (Measurement?) -> Void] = []
+        if case .capturing(let waiting)? = unresolved[key] {
+            listeners = waiting
+        }
+        let measurement = try? outcome.get()
+        if let measurement {
+            unresolved[key] = nil
+            cache.insert(measurement, for: key)
+            latestCaptures.insert((request, measurement), for: request.captureKey)
+            onFreshCapture?(request, measurement)
+        } else {
+            unresolved[key] = .failed
+        }
+        Self.log(outcome, request: request, elapsedMilliseconds: Int(Date().timeIntervalSince(started) * 1000))
+        for listener in listeners {
+            listener(measurement)
         }
     }
 
@@ -316,7 +386,7 @@ final class PixelCaretLocator {
     /// that can be a pitch, else from sibling runs. Failing both, lines the pixels show share the
     /// frame evenly, which puts the caret on its line within a point or two; that share is not
     /// reported as the pitch, so the ghost's rows take the one the host style measured before
-    /// (`OverlayController.linePitch(for:fontSize:)`). Without it the frame itself was taken for the
+    /// (`HostTypefaceResolver.linePitch(for:fontSize:)`). Without it the frame itself was taken for the
     /// caret's line box, two lines tall after a wrap. With one painted line and no pitch the frame is
     /// the one line.
     ///
@@ -657,107 +727,26 @@ final class PixelCaretLocator {
         )
     }
 
-    // MARK: - Capture
-
-    private struct Captured {
-        let bitmap: RGBABitmap
-        let scale: CGFloat
-    }
-
-    private func capture(_ requested: CGRect) async throws -> (Captured, CGRect) {
-        let content = try await currentShareableContent()
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        let scale = NSScreen.screens.first { $0.frame.contains(CGPoint(x: requested.midX, y: requested.midY)) }?.backingScaleFactor ?? 2
-        let region = HostBaselineCalibrator.snappedToPixels(requested, scale: scale)
-        let regionCG = DisplayCoordinateConverter.flippedGlobalRect(region, primaryDisplayHeight: primaryHeight)
-        guard let display = content.displays.first(where: { $0.frame.contains(CGPoint(x: regionCG.midX, y: regionCG.midY)) }) else {
-            throw LocatorError.noDisplay
-        }
-        let ownApplications = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-        let filter = SCContentFilter(display: display, excludingApplications: ownApplications, exceptingWindows: [])
-        let configuration = SCStreamConfiguration()
-        configuration.sourceRect = regionCG.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
-        configuration.width = max(Int((region.width * scale).rounded()), 1)
-        configuration.height = max(Int((region.height * scale).rounded()), 1)
-        configuration.showsCursor = false
-        configuration.captureResolution = .best
-        let image: CGImage = try await withCheckedThrowingContinuation { continuation in
-            SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if let image {
-                    continuation.resume(returning: image)
-                } else {
-                    continuation.resume(throwing: LocatorError.noImage)
-                }
-            }
-        }
-        guard let bitmap = RGBABitmap(image) else { throw LocatorError.noImage }
-        return (Captured(bitmap: bitmap, scale: CGFloat(image.height) / region.height), region)
-    }
-
-    private func currentShareableContent() async throws -> SCShareableContent {
-        if let shareableContent { return shareableContent }
-        let content: SCShareableContent = try await withCheckedThrowingContinuation { continuation in
-            SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { content, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if let content {
-                    continuation.resume(returning: content)
-                } else {
-                    continuation.resume(throwing: LocatorError.noDisplay)
-                }
-            }
-        }
-        shareableContent = content
-        return content
-    }
-
-    private enum LocatorError: Error {
-        case noDisplay
-        case noImage
-    }
-
     // MARK: - Capture dumps (developer diagnostics)
 
-    /// Debug-only, under the calibrator's strip switch
-    /// (`defaults write <bundle> cotabbyDumpCalibrationStrips -bool YES`): every caret capture is
-    /// written as a PNG plus a JSON sidecar (run frame, region, the text's tail, the analyzer's
-    /// lines and the caret they gave) next to the strips, so a caret read a point off can be
-    /// examined on exactly the pixels it came from. Off by default.
-    private static let dumpsCaptures = UserDefaults.standard.bool(forKey: "cotabbyDumpCalibrationStrips")
-
+    /// Written next to the calibrator's strips, under the same switch (`HostPixelCapture.dumpsCaptures`):
+    /// the sidecar carries the run frame, the region, the text's tail, the analyzer's lines and the
+    /// caret they gave, so a caret read a point off can be examined on exactly the pixels it came from.
     private nonisolated static func dumpCapture(
-        _ captured: Captured,
-        region: CGRect,
+        _ captured: HostPixelCapture.Capture,
         request: Request,
         analysis: InkCaretAnalyzer.Measurement?,
-        measurement: Measurement?
+        outcome: Result<Measurement, Failure>
     ) {
-        // The capture itself succeeded; what failed, if anything, was the pixels or the geometry.
-        // Matched as patterns rather than compared with `== nil`, which would reach for the
-        // measurements' `Equatable` conformances, isolated to the main actor.
-        let failure = switch (analysis, measurement) {
-        case (.none, _): "no-ink"
-        case (_, .none): "geometry"
-        default: ""
-        }
-        let folder = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Logs/\(ProcessInfo.processInfo.processName)/strips", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let stamp = Int(Date().timeIntervalSince1970 * 1000)
-        let bitmap = captured.bitmap
-        if let representation = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: bitmap.width, pixelsHigh: bitmap.height, bitsPerSample: 8, samplesPerPixel: 4,
-            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: bitmap.width * 4, bitsPerPixel: 32
-        ), let data = representation.bitmapData {
-            bitmap.bytes.withUnsafeBufferPointer { data.update(from: $0.baseAddress!, count: bitmap.bytes.count) }
-            try? representation.representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent("caret-\(stamp).png"))
+        // An empty label is a capture that gave a caret.
+        var failure = ""
+        if case .failure(let reason) = outcome {
+            failure = reason.label
         }
         func values(_ rect: CGRect) -> [Double] { [rect.minX, rect.minY, rect.width, rect.height].map { Double($0) } }
         var sidecar: [String: Any] = [
             "run_frame": values(request.runFrame),
-            "region": values(region),
+            "region": values(captured.region),
             "scale": Double(captured.scale),
             "text_tail": String(request.paragraphTextBeforeCaret.suffix(60)),
             "trailing_ink_gap": Double(request.trailingInkGap),
@@ -768,34 +757,10 @@ final class PixelCaretLocator {
             sidecar["lines"] = analysis.lines.map { [$0.topRow, $0.bottomRow, $0.inkLeftColumn, $0.inkRightColumn] }
             sidecar["pitch_rows"] = analysis.pitchRows ?? 0
         }
-        if let measurement {
+        if case .success(let measurement) = outcome {
             sidecar["caret"] = values(measurement.caretRect)
         }
-        if let json = try? JSONSerialization.data(withJSONObject: sidecar) {
-            try? json.write(to: folder.appendingPathComponent("caret-\(stamp).json"))
-        }
-    }
-
-    private func store(_ measurement: Measurement, for key: String) {
-        if cache[key] == nil {
-            cacheOrder.append(key)
-            if cacheOrder.count > Self.cacheLimit {
-                cache.removeValue(forKey: cacheOrder.removeFirst())
-            }
-        }
-        cache[key] = measurement
-        failures.remove(key)
-    }
-
-    private func recordLatestCapture(_ measurement: Measurement, for request: Request) {
-        let key = request.captureKey
-        if latestCaptures[key] == nil {
-            latestCaptureOrder.append(key)
-            if latestCaptureOrder.count > Self.cacheLimit {
-                latestCaptures.removeValue(forKey: latestCaptureOrder.removeFirst())
-            }
-        }
-        latestCaptures[key] = (request, measurement)
+        HostPixelCapture.dump(captured.bitmap, prefix: "caret", sidecar: sidecar)
     }
 
     private static func logExtrapolation(_ measurement: Measurement, base: Request, request: Request) {
@@ -816,10 +781,12 @@ final class PixelCaretLocator {
         )
     }
 
-    private static func log(_ measurement: Measurement?, failure: String, request: Request, elapsedMilliseconds: Int) {
+    private static func log(_ outcome: Result<Measurement, Failure>, request: Request, elapsedMilliseconds: Int) {
         guard CotabbyLogger.suggestion.logLevel <= .debug else { return }
+        var succeeded = false
+        if case .success = outcome { succeeded = true }
         var metadata: Logger.Metadata = [
-            "stage": .string(measurement == nil ? "pixel-caret-failed" : "pixel-caret"),
+            "stage": .string(succeeded ? "pixel-caret" : "pixel-caret-failed"),
             "elapsed_ms": .stringConvertible(elapsedMilliseconds),
             "run_frame": .string(String(
                 format: "%.0f,%.0f %.0fx%.0f",
@@ -827,7 +794,8 @@ final class PixelCaretLocator {
             )),
             "paragraph_chars": .stringConvertible(request.paragraphTextBeforeCaret.count)
         ]
-        if let measurement {
+        switch outcome {
+        case .success(let measurement):
             metadata["caret_x"] = .stringConvertible(Double(measurement.caretRect.minX))
             metadata["caret_top"] = .stringConvertible(Double(measurement.caretRect.maxY))
             metadata["caret_h"] = .stringConvertible(Double(measurement.caretRect.height))
@@ -835,9 +803,9 @@ final class PixelCaretLocator {
             metadata["line_count"] = .stringConvertible(measurement.lineCount)
             metadata["line_pitch"] = .stringConvertible(Double(measurement.linePitch ?? 0))
             metadata["baseline_offset"] = .stringConvertible(Double(measurement.baselineOffsetFromTop ?? 0))
-        } else {
-            metadata["reason"] = .string(failure)
+        case .failure(let failure):
+            metadata["reason"] = .string(failure.label)
         }
-        CotabbyLogger.suggestion.debug(measurement == nil ? "Pixel caret unavailable" : "Pixel caret measured", metadata: metadata)
+        CotabbyLogger.suggestion.debug(succeeded ? "Pixel caret measured" : "Pixel caret unavailable", metadata: metadata)
     }
 }

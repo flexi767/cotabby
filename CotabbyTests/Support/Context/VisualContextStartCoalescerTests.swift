@@ -5,18 +5,18 @@ import XCTest
 /// This is the #280 fix: focus flapping (Chrome losing and re-acquiring the AX field) must not
 /// restart the screenshot -> OCR -> cleanup pipeline on every flap.
 final class VisualContextStartCoalescerTests: XCTestCase {
-    private func id(_ element: String, _ sequence: UInt64) -> VisualContextFieldIdentity {
-        VisualContextFieldIdentity(elementIdentifier: element, focusChangeSequence: sequence)
+    private func id(_ element: String, _ sequence: UInt64) -> FocusedInputIdentity {
+        FocusedInputIdentity(elementIdentifier: element, focusChangeSequence: sequence)
     }
 
     func test_decide_matrix() {
         let cases: [(
             name: String,
-            incoming: VisualContextFieldIdentity,
-            active: VisualContextFieldIdentity?,
+            incoming: FocusedInputIdentity,
+            active: FocusedInputIdentity?,
             blocked: Bool,
             permission: Bool,
-            pending: VisualContextFieldIdentity?,
+            pending: FocusedInputIdentity?,
             expected: VisualContextStartDecision
         )] = [
             ("nothing active or pending", id("field", 1), nil, false, true, nil, .start),
@@ -29,8 +29,8 @@ final class VisualContextStartCoalescerTests: XCTestCase {
             ("same element, new sequence", id("field", 2), id("field", 1), false, true, id("other", 5), .start),
             // macOS recycles element hashes, so a matching sequence alone is not the same field.
             ("recycled sequence, different element", id("other", 1), id("field", 1), false, true, nil, .start),
-            ("active blocked, permission granted", id("field", 1), id("field", 1), true, true, nil,
-             .recoverPermissionThenStart),
+            // A grant for the field that owns the blocked session restarts it.
+            ("active blocked, permission granted", id("field", 1), id("field", 1), true, true, nil, .start),
             ("active blocked, permission missing", id("field", 1), id("field", 1), true, false, nil, .ignore),
             // Recovery applies only to the field that owns the blocked session.
             ("blocked session belongs to another field", id("new", 2), id("field", 1), true, true, nil, .start),

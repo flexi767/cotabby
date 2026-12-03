@@ -251,21 +251,6 @@ final class SystemMetricsStoreTests: XCTestCase {
         }
     }
 
-    func test_clear_dropsTheWindowWithoutStoppingSampling() {
-        let probe = SamplerProbe()
-        let store = makeStore(probe: probe)
-
-        runOnMainActor {
-            store.beginSampling()
-            XCTAssertEqual(store.samples.count, 1)
-
-            store.clear()
-            XCTAssertTrue(store.samples.isEmpty)
-
-            store.endSampling()
-        }
-    }
-
     // MARK: - Timer-driven capture
 
     func test_timer_appendsContiguousSamplesWhileActive() {
@@ -354,17 +339,5 @@ final class SystemMetricsStoreTests: XCTestCase {
             XCTAssertGreaterThan(store.samples.first?.footprintBytes ?? 0, 0)
             store.endSampling()
         }
-    }
-}
-
-private func runOnMainActor<Result>(
-    _ body: @MainActor () throws -> Result
-) rethrows -> Result {
-    if Thread.isMainThread {
-        return try MainActor.assumeIsolated(body)
-    }
-
-    return try DispatchQueue.main.sync {
-        try MainActor.assumeIsolated(body)
     }
 }

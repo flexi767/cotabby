@@ -109,10 +109,10 @@ final class SymSpellCorrectorTests: XCTestCase {
     }
 
     func test_coldLookupsShareOneBackgroundLoadThenServeCorrections() {
-        let calls = LockedCounter()
+        let calls = Locked(0)
         let release = DispatchSemaphore(value: 0)
         let corrector = SymSpellCorrector(preloadLanguage: nil, resourceLoader: { _ in
-            calls.increment()
+            calls.withLock { $0 += 1 }
             // Hold the load open so the second lookup definitely arrives while it is in flight.
             release.wait()
             return "bonjour 1000\nbonsoir 500"
@@ -166,115 +166,5 @@ final class SymSpellCorrectorTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.01)
         }
         return condition()
-    }
-}
-
-/// Thread-safe call counter for resource loaders, which run on a background queue.
-private final class LockedCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-
-    var value: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return count
-    }
-
-    func increment() {
-        lock.lock()
-        count += 1
-        lock.unlock()
-    }
-}
-
-/// Behavioral contract tests for the `NSSpellChecker` wrapper used by the typo gate.
-///
-/// `NSSpellChecker` verdicts depend on the machine's spelling configuration, enabled languages, and
-/// learned words, so these tests deliberately avoid pinning concrete dictionary verdicts. They
-/// instead assert the wrapper's documented contracts relative to the live spell server: whole-word
-/// range interpretation for `isTypo`, faithful pass-through of ranked guesses for
-/// `nativeCorrections`, and the single-word, case-transferred shape of `bestCorrection`. Those
-/// relations hold on any machine because both sides of each assertion query the same engine.
-@MainActor
-final class CurrentWordSpellCheckerTests: XCTestCase {
-    /// Mix of well-formed words, misspellings, partially-flagged tokens, trailing punctuation, and
-    /// gibberish, so every range-interpretation branch is exercised on a typical machine while the
-    /// relative assertions stay true on any machine.
-    private let probeWords = ["hello", "helo", "nmae,", "ok nmae", "I'm", "Teh", "qqqqzzzzqq"]
-
-    /// App-hosted tests have crashed deallocating short-lived `@MainActor` objects, so checkers are
-    /// retained for the process lifetime (mirrors `SuggestionStateHelperTests`).
-    private static var retainedCheckers: [CurrentWordSpellChecker] = []
-
-    private func makeChecker() -> CurrentWordSpellChecker {
-        let checker = CurrentWordSpellChecker()
-        Self.retainedCheckers.append(checker)
-        return checker
-    }
-
-    func test_isTypo_emptyWordIsNeverATypo() {
-        XCTAssertFalse(makeChecker().isTypo(""))
-    }
-
-    func test_isTypo_mirrorsSpellServerWholeWordRange() {
-        let checker = makeChecker()
-        let probeTag = NSSpellChecker.uniqueSpellDocumentTag()
-        for word in probeWords {
-            let flagged = NSSpellChecker.shared.checkSpelling(
-                of: word,
-                startingAt: 0,
-                language: nil,
-                wrap: false,
-                inSpellDocumentWithTag: probeTag,
-                wordCount: nil
-            )
-            // The wrapper's whole job is range interpretation: a typo only when the flagged range
-            // starts at 0 and spans the entire token (so "I'm" and "nmae," do not misfire).
-            let expected = flagged.location == 0 && flagged.length == (word as NSString).length
-            XCTAssertEqual(
-                checker.isTypo(word),
-                expected,
-                "isTypo(\"\(word)\") must mirror the spell server range \(flagged)"
-            )
-        }
-    }
-
-    func test_nativeCorrections_passesRankedGuessesThroughNeverNil() {
-        let checker = makeChecker()
-        let probeTag = NSSpellChecker.uniqueSpellDocumentTag()
-        for word in ["helo", "qqqqzzzzqq"] {
-            let fullRange = NSRange(location: 0, length: (word as NSString).length)
-            let rawGuesses = NSSpellChecker.shared.guesses(
-                forWordRange: fullRange,
-                in: word,
-                language: nil,
-                inSpellDocumentWithTag: probeTag
-            ) ?? []
-            XCTAssertEqual(checker.nativeCorrections(for: word), rawGuesses)
-        }
-    }
-
-    func test_bestCorrection_returnsNilOrADifferentSingleWord() {
-        let checker = makeChecker()
-        for word in probeWords {
-            guard let correction = checker.bestCorrection(for: word) else { continue }
-            XCTAssertFalse(correction.isEmpty, "\"\(word)\" produced an empty correction")
-            // Single-word fixes only: a space would break the one-word-replace delete math.
-            XCTAssertFalse(correction.contains(" "), "\"\(word)\" produced a multi-word correction")
-            XCTAssertNotEqual(correction.lowercased(), word.lowercased())
-        }
-    }
-
-    func test_bestCorrection_transfersLeadingCapitalFromTypo() {
-        guard let correction = makeChecker().bestCorrection(for: "Teh") else {
-            // This machine's dictionaries offered no usable guess; the case-transfer contract is
-            // vacuous here rather than failed.
-            return
-        }
-        XCTAssertEqual(
-            correction.first?.isUppercase,
-            true,
-            "a capitalized typo must yield a capitalized correction, got \(correction)"
-        )
     }
 }

@@ -3,8 +3,8 @@ import Foundation
 
 /// File overview:
 /// Declares the shared state and dependency graph for Cotabby's inline-completion orchestrator.
-/// The behavior now lives in `SuggestionCoordinator+*.swift` files so maintainers can read the
-/// state machine by concern instead of scrolling through one monolithic source file.
+/// The behavior lives in `SuggestionCoordinator+*.swift` files so maintainers can read the state
+/// machine by concern instead of scrolling through one monolithic source file.
 ///
 /// Swift does not offer a "type-private across multiple files" access level. Because this
 /// coordinator is split across extension files, coordinator-owned mutable state uses module
@@ -14,14 +14,12 @@ import Foundation
 final class SuggestionCoordinator: ObservableObject {
     /// Coordinator-owned state machine values. Tests inspect these directly, but no UI subscribes
     /// to them, so keeping them as plain properties avoids unrelated menu re-renders.
-    var state: SuggestionDebugState = .idle
+    var state: SuggestionPipelinePhase = .idle
     var overlayState: OverlayState = .hidden(reason: "Overlay idle.")
     var latestGenerationNumber: UInt64?
     /// True while the latest focus snapshot carried host-owned marked text (system inline
     /// prediction or IME composition); see `SuggestionCoordinator+HostMarkedText.swift`.
     var isHoldingForHostMarkedText = false
-    /// Work id of a generation re-issued from the word boundary after a seam misspelling, so the
-    /// retry's own result is judged once and never retried again.
     @Published var visualContextStatus: VisualContextStatus = .idle
     @Published var latestVisualContextText: String?
     @Published var totalTabAcceptedWordCount: Int = 0
@@ -69,12 +67,13 @@ final class SuggestionCoordinator: ObservableObject {
     /// contexts return nil so correction ranking falls back to the system spell checker.
     let spellingLanguageResolver: SpellingLanguageResolver
 
-    /// Optional first-look hook the emoji picker installs to observe the keystroke stream. Called at
-    /// the very top of `handleInputEvent`, before any suggestion logic. Returns `true` when an emoji
-    /// capture is involved with this key, in which case the coordinator stands down so ghost text does
-    /// not compete with the picker. It never consumes keys here (the listen-only observer cannot);
-    /// consumption happens through `InputMonitor.emojiCaptureKeyDecider`.
-    var emojiInputObserver: ((CapturedInputEvent) -> Bool)?
+    /// Optional first-look hook for the inline-command features (emoji picker, macro preview) to
+    /// observe the keystroke stream. Called at the very top of `handleInputEvent`, before any
+    /// suggestion logic. Returns `true` when an inline capture is involved with this key, in which
+    /// case the coordinator stands down so ghost text does not compete with the capture's panel. It
+    /// never consumes keys here (the listen-only observer cannot);
+    /// consumption happens through `InputMonitor.inlineCommandKeyDecider`.
+    var inlineCommandObserver: ((CapturedInputEvent) -> Bool)?
 
     /// Primary language of the active keyboard layout, read at each request build so a writer who
     /// switches layouts to switch languages gets that language's prompt hint and token budget.
@@ -83,18 +82,16 @@ final class SuggestionCoordinator: ObservableObject {
 
     static let totalTabAcceptedWordCountDefaultsKey = "cotabbyTotalAcceptedWordCount"
 
-    // Combine subscriptions are the coordinator's remaining direct mutable bookkeeping.
-    // Async work and active-session storage now live in dedicated collaborators below.
+    // Mutable coordinator state from here down. The session and the debounce/generation tasks
+    // live in `interactionState` and `workController`; what remains is grouped by concern:
+    // request bookkeeping, streaming and typing lookahead, acceptance follow-up, and caches.
     var cancellables = Set<AnyCancellable>()
     var settingsSnapshot: SuggestionSettingsSnapshot
-    /// Last completed round trip per backend, retained across keystrokes. Keeping this separate lets
-    /// a slow HTTP backend retain an appropriate debounce without leaking that latency into the
-    /// in-process engines.
-    var lastLatencyByEngine: [SuggestionEngineKind: Int] = [:]
-    // Synchronous input/focus callbacks cannot directly `await`, so resets are represented as a
+    /// Per-backend latency memory that sizes the next debounce; see `EngineLatencyTracker`.
+    var engineLatency = EngineLatencyTracker()
+    // Synchronous input/focus callbacks cannot directly `await`, so a reset is represented as a
     // barrier task that the next generation must cross before it can ask the runtime for output.
-    var cacheResetSequence: UInt64 = 0
-    var pendingCacheReset: (sequence: UInt64, task: Task<Void, Never>)?
+    var pendingCacheReset: Task<Void, Never>?
     /// One accepted clipboard-relevance verdict per (field session, pasteboard state). The verdict
     /// used to be re-evaluated against the live prefix on every request, and because the clipboard
     /// section precedes the typed prefix in the prompt, every flip rewrote the prompt HEAD and
@@ -132,8 +129,8 @@ final class SuggestionCoordinator: ObservableObject {
     ///
     /// Keystrokes can arrive faster than Chromium publishes contenteditable updates. Without this
     /// token, every key starts its own delayed polling chain and those chains stack up, each doing
-    /// synchronous `refreshNow()` calls on the main actor. Bumping the token makes older chains
-    /// no-op before they can perform another expensive AX read.
+    /// synchronous `refreshNow()` calls on the main actor. `cancelHostPublishPoll()` bumps the
+    /// token, which makes older chains no-op before they can perform another expensive AX read.
     var hostPublishPollGeneration: UInt64 = 0
     /// Suppresses single-poll `Supported → Blocked → Supported` flicker on the same focused element
     /// so the overlay does not tear down and rebuild on every transient AX redraw. See
@@ -187,10 +184,20 @@ final class SuggestionCoordinator: ObservableObject {
     /// accept on the last word. See `SuggestionSessionReconciler.isStaleAcceptanceEcho`.
     var lastAcceptedTail: AcceptedSuggestionTail?
 
-    /// Wall-clock moment of the most recent committed acceptance. The stability gate uses its age
-    /// to scope the backward-drift hold: only geometry read shortly after our own insert can be
-    /// the stale-frame kind, so older backward corrections stay re-anchorable.
-    var lastAcceptanceAt: Date?
+    /// `ProcessInfo.systemUptime` of the most recent committed acceptance. Monotonic, so a clock
+    /// change cannot stretch either window keyed on its age. The stability gate uses it to scope
+    /// the backward-drift hold: only geometry read shortly after our own insert can be the
+    /// stale-frame kind, so older backward corrections stay re-anchorable. The post-accept hold
+    /// uses it to defer screen-context retirement while the user is still accepting.
+    var lastAcceptanceAt: TimeInterval?
+
+    /// The pending re-check of a screen-context change deferred by the post-accept hold. Replaced
+    /// by each newer change and cancelled on stop, so at most one retirement is ever owed.
+    var deferredScreenContextRetirement: Task<Void, Never>?
+
+    /// The post-accept hold (`SuggestionAvailabilityEvaluator.postAcceptHoldMilliseconds`). Fixed
+    /// product policy; stored here only so tests can shorten it.
+    var postAcceptHoldMilliseconds = SuggestionAvailabilityEvaluator.postAcceptHoldMilliseconds
 
     /// Bounded string-only memory of recent suggestions for instant re-show on rollback and
     /// re-entry (see `SuggestionAnchorCache`). `cotabbyAnchorReuseDisabled` is the kill switch.
@@ -204,10 +211,9 @@ final class SuggestionCoordinator: ObservableObject {
     static let unusableCompletionRetryDisabledDefaultsKey = "cotabbyUnusableCompletionRetryDisabled"
     static let continuationPrefetchDisabledDefaultsKey = "cotabbyContinuationPrefetchDisabled"
 
-    /// Expected post-acceptance context. A speculative result may predate the live generation
-    /// only when both its writing session and exact text match. A matching draft in a different
-    /// conversation must never receive this exemption. The host-publish poll shares that rule.
-    var pendingSpeculativeContext: FocusedInputContext?
+    /// The outstanding bet on text the host has not published yet; `apply` and the host-publish
+    /// poll both validate results against it. See `SpeculativeBet`.
+    var speculativeBet = SpeculativeBet.idle
 
     /// One bounded next-word request can outlive consumption of its source word. It has its own
     /// work identity so accepting a correction does not cancel the answer being prepared for it.
@@ -314,7 +320,7 @@ final class SuggestionCoordinator: ObservableObject {
             }
             .store(in: &cancellables)
 
-        permissionManager.inputMonitoringGrantedPublisher
+        permissionManager.accessibilityGrantedPublisher
             .sink { [weak self] _ in
                 self?.handlePermissionChange()
             }
@@ -395,22 +401,12 @@ final class SuggestionCoordinator: ObservableObject {
                 self.cancelPredictionWork()
                 self.clearSuggestion()
                 self.hideOverlay(reason: "Overlay hidden because screen context was invalidated.")
-                if case .disabled = self.state { return }
-                self.state = .idle
+                self.state.settle()
             }
         }
 
         visualContextCoordinator.onInjectedContextReady = { [weak self] identity in
-            guard let self, self.focusModel.snapshot.context?.identity == identity else { return }
-            // A host may expose identical URL/title/geometry for two chats. Changed screen text
-            // is then our next navigation signal. Retire visible tails as well as cached/async
-            // work; keeping an old tail stable would let it outlive arbitrarily many refreshes.
-            self.suggestionAnchorCache = SuggestionAnchorCache()
-            self.clipboardPrefaceMemo = nil
-            self.cancelPredictionWork()
-            self.clearSuggestion()
-            self.hideOverlay(reason: "Overlay hidden because screen context changed.")
-            self.schedulePredictionForCurrentFocusIfPossible(matching: identity)
+            self?.handleInjectedContextReady(identity)
         }
         visualContextCoordinator.refreshContextProvider = { [weak self] in
             self?.currentVisualRefreshContext()

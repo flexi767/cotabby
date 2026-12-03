@@ -52,7 +52,7 @@ final class ShortcutConflictTests: XCTestCase {
     func test_conflict_ignoresDisabledSentinel() {
         let model = makeModel()
         let conflict = model.conflictingShortcutName(
-            keyCode: SuggestionSettingsModel.disabledKeyCode,
+            keyCode: SuggestionSettingsStore.disabledKeyCode,
             modifiers: [],
             excluding: .toggleTabby
         )
@@ -161,12 +161,6 @@ final class ShortcutConflictTests: XCTestCase {
     // MARK: - Helpers
 
     private func makeModel() -> SuggestionSettingsModel {
-        let suiteName = TestDefaults.uniqueSuiteName("cotabby.test.shortcutConflict.")
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-        addTeardownBlock {
-            defaults.removePersistentDomain(forName: suiteName)
-        }
-        return SuggestionSettingsModel(configuration: .standard, userDefaults: defaults)
+        SuggestionSettingsModel(configuration: .standard, userDefaults: IsolatedUserDefaults.make())
     }
 }

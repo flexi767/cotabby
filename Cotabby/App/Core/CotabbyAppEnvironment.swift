@@ -11,40 +11,43 @@ import Logging
 /// elsewhere. That keeps lifecycle ownership easy to follow.
 @MainActor
 final class CotabbyAppEnvironment {
+    // `private` members are graph-internal: nothing outside the initializer reads them, but they
+    // stay stored because several are only weakly captured by the closures wired below and would
+    // otherwise deallocate as soon as `init` returns.
     let permissionManager: PermissionManager
     let runtimeModel: RuntimeBootstrapModel
     let modelDownloadManager: ModelDownloadManager
     let focusModel: FocusTrackingModel
     let inputMonitor: InputMonitor
     /// Temporarily pauses Calendar AX traversal only while its date/time editor is active.
-    let calendarAccessibilityCaptureGuard: CalendarAccessibilityCaptureGuard
+    private let calendarAccessibilityCaptureGuard: CalendarAccessibilityCaptureGuard
     let appUpdateManager: AppUpdateManager
     let permissionGuidanceController: PermissionGuidanceController
     let suggestionSettings: SuggestionSettingsModel
-    let openAICompatibleConnectionModel: OpenAICompatibleConnectionModel
+    private let openAICompatibleConnectionModel: OpenAICompatibleConnectionModel
     let foundationModelAvailabilityService: FoundationModelAvailabilityService
     let powerSourceMonitor: PowerSourceMonitor
     /// Process-lifetime Low Power Mode observer shared with suggestion orchestration.
-    let lowPowerModeMonitor: LowPowerModeMonitor
+    private let lowPowerModeMonitor: LowPowerModeMonitor
     /// Detects when a composing input method (Japanese kana, Chinese pinyin, Korean hangul, ...) is
     /// active so `SuggestionInserter` commits accepted text through an IME-safe path instead of a
     /// synthetic keystroke the input method would swallow. See `KeyboardInputSourceMonitor`.
-    let keyboardInputSourceMonitor: KeyboardInputSourceMonitor
-    let clipboardContextProvider: ClipboardContextProvider
+    private let keyboardInputSourceMonitor: KeyboardInputSourceMonitor
+    private let clipboardContextProvider: ClipboardContextProvider
     let suggestionCoordinator: SuggestionCoordinator
-    let emojiPickerController: EmojiPickerController
-    let macroController: MacroController
+    private let emojiPickerController: EmojiPickerController
+    private let macroController: MacroController
     let inlineCommandCoordinator: InlineCommandCoordinator
     /// Shares the loaded llama model with other apps over 127.0.0.1 (off by default; see the type).
     let localModelEndpoint: LocalModelEndpoint
-    let emojiUsageStore: EmojiUsageStore
+    private let emojiUsageStore: EmojiUsageStore
     let phraseMemoryStore: PhraseMemoryStore
     let personalWordStore: PersonalWordStore
     let suggestionUsageLog: SuggestionUsageLog
     let welcomeCoordinator: WelcomeCoordinator
-    let huggingFaceSearchService: HuggingFaceSearchService
-    let performanceMetricsStore: PerformanceMetricsStore
-    let qualityMetricsStore: SuggestionQualityMetricsStore
+    private let huggingFaceSearchService: HuggingFaceSearchService
+    private let performanceMetricsStore: PerformanceMetricsStore
+    private let qualityMetricsStore: SuggestionQualityMetricsStore
     let typingHistoryStore: TypingHistoryStore
     let settingsCoordinator: SettingsCoordinator
     let activationIndicatorController: ActivationIndicatorController
@@ -53,6 +56,14 @@ final class CotabbyAppEnvironment {
     let focusDebugOverlayController: FocusDebugOverlayController?
 
     private var cancellables = Set<AnyCancellable>()
+
+    /// Xcode's app-hosted unit tests launch the real menu-bar app binary before loading the test
+    /// bundle. Those tests build the services they need directly, so the host process must not touch
+    /// user data or start global taps, focus polling, update checks, or the llama runtime: that only
+    /// adds side effects and can crash before a test assertion runs. XCTest alone sets this variable.
+    static var isRunningUnderXCTest: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
 
     init() {
         CotabbyLogger.app.info("Building dependency graph")
@@ -78,8 +89,10 @@ final class CotabbyAppEnvironment {
         let lowPowerModeMonitor = LowPowerModeMonitor()
         let keyboardInputSourceMonitor = KeyboardInputSourceMonitor()
         let suppressionController = InputSuppressionController()
+        // Accessibility authorizes both listen-only and active taps. Gating on it also keeps a
+        // listen-only tap from being created early, which would make macOS prompt for Input Monitoring.
         let inputMonitor = InputMonitor(
-            permissionProvider: { permissionManager.inputMonitoringGranted },
+            permissionProvider: { permissionManager.accessibilityGranted },
             suppressionController: suppressionController
         )
         let calendarAccessibilityCaptureGuard = CalendarAccessibilityCaptureGuard()
@@ -243,12 +256,9 @@ final class CotabbyAppEnvironment {
                 suggestionSettings?.openAICompatibleModelName.nonEmpty
             }
         )
-        // Under `-cotabby-debug` with `cotabbyDebugForcedSuggestion` set, every request answers with
-        // that fixed text so ghost placement can be measured deterministically without a model.
         // Typing history owns its own encrypted archive. Inside the XCTest host it starts empty and
         // never opens the real archive or Keychain item, so tests cannot read or overwrite it.
-        let isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-        let typingHistoryStore = TypingHistoryStore(loadsArchive: !isTestHost)
+        let typingHistoryStore = TypingHistoryStore(loadsArchive: !Self.isRunningUnderXCTest)
         // Phrase shortcuts answer from history before the router runs. The live engine kind is
         // read per request so a power-source switch to the endpoint stops shortcuts immediately.
         let historyAwareEngine = TypingHistoryPhraseEngine(
@@ -256,6 +266,8 @@ final class CotabbyAppEnvironment {
             history: typingHistoryStore,
             engineKind: { [weak suggestionSettings] in suggestionSettings?.selectedEngine ?? .openAICompatible }
         )
+        // Under `-cotabby-debug` with `cotabbyDebugForcedSuggestion` set, every request answers with
+        // that fixed text so ghost placement can be measured deterministically without a model.
         let suggestionEngine: any SuggestionGenerating = DebugForcedSuggestionEngine.isConfigured()
             ? DebugForcedSuggestionEngine(wrapping: historyAwareEngine)
             : historyAwareEngine
@@ -363,14 +375,14 @@ final class CotabbyAppEnvironment {
             engine: MacroEngine.standard(),
             panel: InlinePreviewPanelController(),
             focusModel: focusModel,
+            inputMonitor: inputMonitor,
             inserter: suggestionInserter,
             isEnabled: { suggestionSettings.isMacroExpansionEnabled },
             acceptKeyLabel: {
                 suggestionSettings.emojiPickerAcceptKeyLabel(
                     forBundleIdentifier: focusModel.snapshot.bundleIdentifier
                 )
-            },
-            isWordAcceptKey: { inputMonitor.isWordAcceptKey($0) }
+            }
         )
         // One coordinator fans every keystroke out to both inline-command controllers and owns the
         // input monitor's single capture decider and interception flag, which the `:` and `/` features
@@ -380,7 +392,7 @@ final class CotabbyAppEnvironment {
             macro: macroController,
             inputMonitor: inputMonitor
         )
-        suggestionCoordinator.emojiInputObserver = { [weak inlineCommandCoordinator] event in
+        suggestionCoordinator.inlineCommandObserver = { [weak inlineCommandCoordinator] event in
             inlineCommandCoordinator?.observe(event) ?? false
         }
         suggestionCoordinator.keyboardLanguageCodeProvider = { [weak keyboardInputSourceMonitor] in
@@ -418,7 +430,7 @@ final class CotabbyAppEnvironment {
         // One model for Cotabby and the dictation apps that point their "Custom" provider here. Not
         // in the test host, where nothing should bind a port.
         localModelEndpoint = LocalModelEndpoint(runtime: runtimeManager)
-        if !isTestHost { localModelEndpoint.startIfEnabled() }
+        if !Self.isRunningUnderXCTest { localModelEndpoint.startIfEnabled() }
         self.settingsCoordinator = settingsCoordinator
         self.activationIndicatorController = activationIndicatorController
         self.vehicleSearchOverlayController = vehicleSearchOverlayController
@@ -445,7 +457,7 @@ final class CotabbyAppEnvironment {
                         disabledAppBundleIdentifiers: settings.disabledAppBundleIdentifiers,
                         disabledDomains: PerDomainDisableSettings.disabledDomains(),
                         suggestInIntegratedTerminals: settings.suggestInIntegratedTerminals,
-                        inputMonitoringGranted: permissionManager.inputMonitoringGranted,
+                        accessibilityGranted: permissionManager.accessibilityGranted,
                         focusSnapshot: snapshot,
                         checkCapability: false
                     ) == nil
@@ -467,7 +479,8 @@ final class CotabbyAppEnvironment {
         // The global-toggle hotkey is the exception: its tap is install-on-demand so a user who
         // never binds it pays zero per-keystroke cost. Install/uninstall whenever the binding
         // crosses the unbound/bound boundary or when the key code itself changes.
-        suggestionSettings.$globalToggleKeyCode
+        suggestionSettings.$globalToggleBinding
+            .map { $0.keyCode }
             .removeDuplicates()
             .sink { [weak inputMonitor] _ in
                 inputMonitor?.refreshToggleTap()
@@ -528,7 +541,7 @@ final class CotabbyAppEnvironment {
             return
         }
 
-        let profile = isPluggedIn ? suggestionSettings.pluggedInProfile : suggestionSettings.batteryProfile
+        let profile = suggestionSettings.powerProfile(for: PowerSource(isPluggedIn: isPluggedIn))
 
         switch profile {
         case .appleIntelligence:

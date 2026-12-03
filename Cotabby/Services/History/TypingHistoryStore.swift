@@ -29,18 +29,64 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     @Published private(set) var preferences: TypingHistoryPreferences
     @Published private(set) var recordCount = 0
     @Published private(set) var status: Status = .loading
-    @Published private(set) var isImporting = false
-    @Published private(set) var lastImportMessage: String?
+    /// Where the Cotypist import stands. One value, so "importing" and "here is the last result"
+    /// cannot both be showing.
+    nonisolated enum ImportState: Equatable {
+        case idle
+        case importing
+        /// The last import ended, with the line Settings shows for it (a count, or why it failed).
+        case finished(String)
+    }
+
+    /// The one line of feedback Settings shows under the entry count.
+    nonisolated struct Notice: Equatable {
+        let text: String
+        let isError: Bool
+    }
+
+    @Published private(set) var importState: ImportState = .idle
     /// Why the last Delete All failed, until a later one succeeds. While it is set the history is
     /// still stored, so Settings keeps showing it and keeps Delete All available for a retry.
+    /// Independent of `importState`: a failed deletion can sit beside an earlier import result,
+    /// and Delete All can run while a file is still being read.
     @Published private(set) var deletionError: String?
+
+    /// The most important thing to tell the user right now. Problems outrank progress: a deletion
+    /// that did not happen, then an archive that cannot be read, then the import.
+    var notice: Notice? {
+        if let deletionError {
+            return Notice(text: deletionError, isError: true)
+        }
+        if case let .unavailable(message) = status {
+            return Notice(text: message, isError: true)
+        }
+        switch importState {
+        case .idle:
+            return nil
+        case .importing:
+            return Notice(text: "Importing…", isError: false)
+        case .finished(let message):
+            return Notice(text: message, isError: false)
+        }
+    }
+
+    /// Import needs a readable archive and never overlaps another import.
+    var canImport: Bool {
+        status == .ready && importState != .importing
+    }
+
+    /// Delete All also clears an archive that can no longer be opened (its entries can't be
+    /// counted, so the count reads zero) and stays available after a failed deletion so it can be
+    /// retried. Never during an import, which would add entries back.
+    var canDeleteAll: Bool {
+        guard importState != .importing else { return false }
+        if case .unavailable = status { return true }
+        return recordCount > 0 || deletionError != nil
+    }
 
     /// Oldest records are dropped past this many. Retrieval and the phrase table stay small enough
     /// to rebuild in a second or two, and very old writing says little about how the user writes now.
     static let maximumRecords = 20_000
-    /// Fields with less text than this are not worth keeping ("ok", a search term).
-    static let minimumRecordedCharacters = 20
-
     private let vault: TypingHistoryVault
     /// Every write and delete goes through this so a deletion can never be undone by a save that
     /// was already running (see `TypingHistoryWriter`).
@@ -61,8 +107,10 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     /// How long typing must pause before a background save; injectable so tests need not wait.
     private let saveDelayNanoseconds: UInt64
     private var records: [TypingHistoryRecord] = []
-    private var index: TypingHistoryIndex?
-    private var phrases: TypingHistoryPhrasePredictor?
+    /// Built together from one snapshot of `records` and replaced together, so examples and phrase
+    /// shortcuts never describe two different versions of the history. Nil until the first build
+    /// finishes and after Delete All.
+    private var search: SearchStructures?
     private var rebuildGeneration = 0
     private var saveTask: Task<Void, Never>?
     private var activeRecording: ActiveRecording?
@@ -73,6 +121,14 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     private static let maximumRecentRecordings = 64
     /// Ranked example candidates for the current query block (see `historyExamples`).
     private var exampleCache: (key: String, candidates: [TypingHistoryIndex.Candidate])?
+    /// The examples most recently handed to a prompt, per field, so a new ranking that still rates
+    /// them highly keeps the prompt (and its KV cache) unchanged. Cleared with `exampleCache`.
+    private var shownExamples: (fieldKey: UInt64, examples: [String])?
+
+    nonisolated private struct SearchStructures: Sendable {
+        let index: TypingHistoryIndex
+        let phrases: TypingHistoryPhrasePredictor
+    }
 
     /// The field being typed in right now. Its raw text is kept here and only scrubbed and copied
     /// into `records` when saving or when focus moves on, so recording costs a string comparison
@@ -127,7 +183,7 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
         guard preferences.isUsingHistory != enabled else { return }
         preferences.isUsingHistory = enabled
         userDefaults.set(enabled, forKey: DefaultsKey.isUsingHistory)
-        exampleCache = nil
+        invalidateExamples()
     }
 
     func setRecording(_ enabled: Bool) {
@@ -245,12 +301,11 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
         let snapshot = records.filter { $0.id != activeID }
         Task { [weak self] in
             let built = await Task.detached(priority: .utility) {
-                (TypingHistoryIndex(records: snapshot), TypingHistoryPhrasePredictor(records: snapshot))
+                SearchStructures(index: TypingHistoryIndex(records: snapshot), phrases: TypingHistoryPhrasePredictor(records: snapshot))
             }.value
             guard let self, generation == self.rebuildGeneration else { return }
-            self.index = built.0
-            self.phrases = built.1
-            self.exampleCache = nil
+            self.search = built
+            self.invalidateExamples()
         }
     }
 
@@ -303,7 +358,7 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
                 fieldKey: fieldKey,
                 recordID: UUID(),
                 bundleIdentifier: input.bundleIdentifier,
-                domain: SurfaceContextComposer.registrableDomain(from: input.focusedURLString),
+                domain: SurfaceContextComposer.siteHost(from: input.focusedURLString),
                 createdAt: Date(),
                 rawText: text,
                 rawTypedLength: typedLength,
@@ -324,7 +379,7 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     /// There, only a new window title together with nothing of the old window left in the new one
     /// marks another document (a different note or file shown in the same view).
     private func holdsNewDocument(_ active: ActiveRecording, input: FocusedInputSnapshot, text: String) -> Bool {
-        if Self.isWorthKeeping(active.rawText) {
+        if TypingHistoryRecord.isWorthKeeping(active.rawText) {
             guard input.precedingTextMayBeTruncated else { return !Self.keepsMostOf(active.rawText, in: text) }
             return active.windowTitle != input.windowTitle && !Self.sharesContent(active.rawText, with: text)
         }
@@ -336,9 +391,12 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     }
 
     /// Terminals are never recorded: their text is shell commands and output, where secrets are
-    /// common and nothing is the user's prose.
+    /// common and nothing is the user's prose. That includes terminal screen fields (HerdrM,
+    /// Ghostty), where Cotabby suggests but the field holds the whole screen, output included.
     private static func isTerminal(_ input: FocusedInputSnapshot) -> Bool {
-        input.isIntegratedTerminal || AppSurfaceClassifier.classify(bundleIdentifier: input.bundleIdentifier) == .terminal
+        input.isIntegratedTerminal
+            || AppSurfaceClassifier.classify(bundleIdentifier: input.bundleIdentifier) == .terminal
+            || TerminalAppDetector.isTerminalScreenField(bundleIdentifier: input.bundleIdentifier)
     }
 
     /// Continues the record of a recently finished field when the user comes back to it, but only
@@ -362,7 +420,7 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
         let changed = materializeActiveRecording()
         // Only writing worth keeping can be resumed; remembering an emptied field would replace the
         // entry for the text it held before.
-        if Self.isWorthKeeping(finished.rawText) {
+        if TypingHistoryRecord.isWorthKeeping(finished.rawText) {
             recentRecordings[finished.fieldKey] = finished
             if recentRecordings.count > Self.maximumRecentRecordings, let oldest = recentRecordings.values
                 .min(by: { $0.createdAt < $1.createdAt }) {
@@ -374,11 +432,6 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
             scheduleSave()
             rebuildSearchStructures()
         }
-    }
-
-    /// Fields with less text than `minimumRecordedCharacters` are not worth keeping.
-    private static func isWorthKeeping(_ text: String) -> Bool {
-        text.trimmingCharacters(in: .whitespacesAndNewlines).count >= minimumRecordedCharacters
     }
 
     /// Whether `new` keeps at least half of `old` in place: their common start plus common end.
@@ -428,7 +481,7 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
             before: String(active.rawText[..<split]), after: String(active.rawText[split...])
         )
         let existingIndex = records.firstIndex { $0.id == active.recordID }
-        guard Self.isWorthKeeping(text) else {
+        guard TypingHistoryRecord.isWorthKeeping(text) else {
             // The user deleted the field's text down to nothing worth keeping.
             if let existingIndex {
                 records.remove(at: existingIndex)
@@ -464,14 +517,20 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
         records.removeFirst(records.count - Self.maximumRecords)
     }
 
+    /// Both example caches describe the index and preferences they were ranked under, so they
+    /// are always dropped together when either changes.
+    private func invalidateExamples() {
+        exampleCache = nil
+        shownExamples = nil
+    }
+
     // MARK: - Import and deletion
 
     /// Imports a Cotypist `user_inputs.json` export. Entries whose text is already in history are
     /// skipped, so importing the same file twice adds nothing.
     func importCotypistExport(from url: URL) async {
-        guard status == .ready, !isImporting else { return }
-        isImporting = true
-        defer { isImporting = false }
+        guard canImport else { return }
+        importState = .importing
         let generation = persistenceGeneration
         do {
             let imported = try await Task.detached(priority: .userInitiated) {
@@ -479,13 +538,15 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
             }.value
             // Delete All ran while the file was being read; adding the import now would partly undo it.
             guard generation == persistenceGeneration else {
-                lastImportMessage = "Import cancelled because typing history was deleted."
+                importState = .finished("Import cancelled because typing history was deleted.")
                 return
             }
             let knownTexts = Set(records.map(\.text))
             let fresh = imported.filter { !knownTexts.contains($0.text) }
-            lastImportMessage = "Imported \(fresh.count) entries"
-                + (imported.count > fresh.count ? " (\(imported.count - fresh.count) were already in your history)." : ".")
+            importState = .finished(
+                "Imported \(fresh.count) entries"
+                    + (imported.count > fresh.count ? " (\(imported.count - fresh.count) were already in your history)." : ".")
+            )
             guard !fresh.isEmpty else { return }
             records.append(contentsOf: fresh)
             trimToCapacity()
@@ -494,7 +555,9 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
             scheduleSave()
             rebuildSearchStructures()
         } catch {
-            lastImportMessage = (error as? LocalizedError)?.errorDescription ?? "Import failed: \(error.localizedDescription)"
+            importState = .finished(
+                (error as? LocalizedError)?.errorDescription ?? "Import failed: \(error.localizedDescription)"
+            )
         }
     }
 
@@ -521,11 +584,14 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
         records = []
         recordCount = 0
         savedChangeCount = changeCount
-        index = nil
-        phrases = nil
-        exampleCache = nil
+        search = nil
+        invalidateExamples()
         rebuildGeneration += 1
-        lastImportMessage = nil
+        // An import still reading its file stays in progress; it notices the deletion itself and
+        // reports that it was cancelled.
+        if case .finished = importState {
+            importState = .idle
+        }
         deletionError = nil
         status = .ready
     }
@@ -533,7 +599,7 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     // MARK: - SuggestionHistoryProviding
 
     func historyExamples(for context: FocusedInputContext, engine: SuggestionEngineKind) -> [String] {
-        guard preferences.isUsingHistory, engine != .openAICompatible, let index else { return [] }
+        guard preferences.isUsingHistory, engine != .openAICompatible, let index = search?.index else { return [] }
         let stableText = TypingHistoryQuery.stableText(from: context.precedingText)
         // The window title (an email subject, a document name) is the most stable topical signal a
         // field has, so it joins the query even before the first full block of words is typed.
@@ -546,18 +612,55 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
             candidates = index.candidates(for: TypingHistoryQuery(
                 text: queryText,
                 bundleIdentifier: context.bundleIdentifier,
-                domain: SurfaceContextComposer.registrableDomain(from: context.focusedURLString),
+                domain: SurfaceContextComposer.siteHost(from: context.focusedURLString),
                 currentFieldText: context.precedingText
             ))
             exampleCache = (cacheKey, candidates)
         }
         // The ranking holds for a whole block of words, but the field keeps growing inside the
         // block, so the check against echoing the user's own draft runs on the live text each time.
-        return TypingHistoryIndex.examples(from: candidates, currentFieldText: context.precedingText)
+        let fresh = TypingHistoryIndex.examples(from: candidates, currentFieldText: context.precedingText)
+        // Keep the examples already in the prompt while the new ranking still rates them among its
+        // best few. Each change of the examples re-decodes that prompt section and everything after
+        // it (~100 ms on a 4B-class model), and a block boundary often only reshuffles near-equal
+        // matches; a passage that dropped out of the top candidates, or now echoes the draft, is
+        // still replaced at once.
+        let fieldKey = context.focusedInputIdentityKey
+        var examples = fresh
+        if let shown = shownExamples, shown.fieldKey == fieldKey, !shown.examples.isEmpty {
+            let stillRanked = TypingHistoryIndex.examples(
+                from: candidates, currentFieldText: context.precedingText, limit: Self.stickyExampleRankLimit
+            )
+            examples = Self.stableExamples(shown: shown.examples, ranked: stillRanked, fresh: fresh)
+        }
+        shownExamples = (fieldKey, examples)
+        return examples
+    }
+
+    /// How far down the new ranking an example already in the prompt may fall and still be kept.
+    private static let stickyExampleRankLimit = 6
+
+    /// Keeps every shown example that is still ranked, in its position, and fills only the slots of
+    /// examples that dropped out with the best fresh ones. The prompt then diverges at the first
+    /// replaced example instead of at the start of the section, so less of it is re-decoded.
+    static func stableExamples(shown: [String], ranked: [String], fresh: [String]) -> [String] {
+        var replacements = fresh.filter { !shown.contains($0) }
+        var result: [String] = []
+        for example in shown {
+            if ranked.contains(example) {
+                result.append(example)
+            } else if !replacements.isEmpty {
+                result.append(replacements.removeFirst())
+            }
+        }
+        while result.count < fresh.count, !replacements.isEmpty {
+            result.append(replacements.removeFirst())
+        }
+        return result
     }
 
     func phraseContinuation(for request: SuggestionRequest, engine: SuggestionEngineKind) -> String? {
-        guard preferences.isUsingHistory, engine != .openAICompatible, let phrases else { return nil }
+        guard preferences.isUsingHistory, engine != .openAICompatible, let phrases = search?.phrases else { return nil }
         // Text after the caret on the same line would be pushed along by an inserted phrase; leave
         // those mid-line positions to the model, which sees the trailing text.
         let restOfLine = request.context.trailingText.prefix { !$0.isNewline }

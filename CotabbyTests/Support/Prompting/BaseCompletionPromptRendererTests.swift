@@ -17,7 +17,7 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
     func test_noContext_returnsExactPrefixVerbatim() {
         for prefix in ["I am writing to ", "doing my aft", "see you   \n", "Hi team,\n\n\t- "] {
             XCTAssertEqual(
-                BaseCompletionPromptRenderer.prompt(prefixText: prefix, applicationName: "Mail", userName: nil),
+                BaseCompletionPromptRenderer.prompt(prefixText: prefix, userName: nil),
                 prefix,
                 "prefix \(prefix.debugDescription)"
             )
@@ -29,7 +29,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
     func test_whitespaceOnlyOptionalInputsAddNoPreface() {
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: "A new thought ",
-            applicationName: "Notes",
             userName: "  \n",
             trailingText: "  \n\t",
             customRules: ["", "   "],
@@ -45,7 +44,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
     func test_zeroSuffixAllowanceOmitsFollowingText() {
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: "We are meeting ",
-            applicationName: "Mail",
             userName: nil,
             trailingText: " on Friday.",
             maxSuffixCharacters: 0
@@ -63,7 +61,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
     func test_allContext_rendersEverySectionInOrderWithPrefixLast() {
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: "the meeting is at ",
-            applicationName: "Mail",
             userName: " Jacob ",
             trailingText: " on Friday.",
             customRules: ["  terse ", "", "warm"],
@@ -90,10 +87,32 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
         )
     }
 
-    func test_learnedPhrasesAreStatedAsHabitAndRankedAboveClipboardAndScreen() {
+    /// Context runs from least to most volatile so a change re-decodes as little cached prompt as
+    /// possible: pinned clipboard, then the screen excerpt, then history examples (which move
+    /// every few words), then the following text and the caret prefix.
+    func test_historyExamplesFollowClipboardAndScreenText() {
+        let prompt = BaseCompletionPromptRenderer.prompt(
+            prefixText: "the meeting is at ",
+            userName: nil,
+            trailingText: " on Friday.",
+            clipboardContext: "zoom link",
+            visualContextSummary: "Calendar: Q3 planning 3pm",
+            historyExamples: ["See you at the standup."]
+        )
+        XCTAssertEqual(
+            prompt,
+            [
+                "On the clipboard: zoom link",
+                "Nearby on screen: Calendar: Q3 planning 3pm",
+                "Earlier writing by the same author:\n“See you at the standup.”",
+                "Later in the same passage:\n“ on Friday.”"
+            ].joined(separator: "\n") + "\n\nthe meeting is at "
+        )
+    }
+
+    func test_learnedPhrasesAreStatedAsHabitAfterClipboardAndScreen() {
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: "Thanks for the ping. I will send the",
-            applicationName: "Slack",
             userName: nil,
             learnedPhrases: ["I will send the revised deck tomorrow", "let me know if that works"],
             clipboardContext: "zoom link",
@@ -112,15 +131,14 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
         let phrasesIndex = prompt.range(of: "Phrases this writer reuses")!.lowerBound
         let clipboardIndex = prompt.range(of: "On the clipboard")!.lowerBound
         let screenIndex = prompt.range(of: "Nearby on screen")!.lowerBound
-        XCTAssertLessThan(phrasesIndex, clipboardIndex)
         XCTAssertLessThan(clipboardIndex, screenIndex)
+        XCTAssertLessThan(screenIndex, phrasesIndex)
         XCTAssertTrue(prompt.hasSuffix("I will send the"))
     }
 
     func test_noLearnedPhrasesMeansNoPhrasesLine() {
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: "I will send the",
-            applicationName: "Slack",
             userName: nil,
             learnedPhrases: ["   "]
         )
@@ -133,7 +151,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
         let prefix = "We are meeting "
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: prefix,
-            applicationName: "Mail",
             userName: nil,
             trailingText: " on Friday.\n\nAlready written.",
             maxSuffixCharacters: 11
@@ -162,7 +179,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
         for testCase in cases {
             let prompt = BaseCompletionPromptRenderer.prompt(
                 prefixText: "Thanks",
-                applicationName: testCase.surface.applicationName,
                 userName: nil,
                 surfaceContext: testCase.surface,
                 usesCompactSurfaceContext: testCase.compact
@@ -178,7 +194,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
     func test_characterBudget_dropsLowerPrioritySectionsWhenExhausted() {
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: "abc",
-            applicationName: "Notes",
             userName: nil,
             languageInstruction: "Write in English.",
             clipboardContext: "zoom link",
@@ -192,7 +207,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
     func test_screenPriorityCanOutrankLanguageUnderATightBudget() {
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: "abc",
-            applicationName: "Notes",
             userName: nil,
             languageInstruction: "Write in English.",
             visualContextSummary: "green",
@@ -206,7 +220,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
     func test_maxScreenCharactersCapsTheLabelledSection() {
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: "xyz",
-            applicationName: "Notes",
             userName: nil,
             visualContextSummary: "abcdefghij",
             maxScreenCharacters: 25
@@ -218,7 +231,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
     func test_prefixLongerThanBudgetKeepsCaretSideAndDropsContext() {
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: "hello world",
-            applicationName: "Notes",
             userName: "Jacob",
             contextBudget: 5
         )
@@ -231,7 +243,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
         let prefix = "We are meeting "
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: prefix,
-            applicationName: "Mail",
             userName: nil,
             trailingText: " on Friday.",
             contextBudget: prefix.count + 10
@@ -243,7 +254,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
         XCTAssertEqual(
             BaseCompletionPromptRenderer.prompt(
                 prefixText: "This must not escape the budget.",
-                applicationName: "Notes",
                 userName: nil,
                 contextBudget: 0
             ),
@@ -255,10 +265,9 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
     /// otherwise the settings UI advertises a limit the prompt silently undercuts.
     @MainActor
     func test_notesSectionAdmitsTheFullAdvertisedExtendedContext() async {
-        let notes = String(repeating: "n", count: SuggestionSettingsModel.maximumExtendedContextCharacters)
+        let notes = String(repeating: "n", count: SuggestionSettingsStore.maximumExtendedContextCharacters)
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: "abc",
-            applicationName: "Notes",
             userName: nil,
             extendedContext: notes
         )
@@ -278,7 +287,7 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
         )
         for availableSurfaceCharacters in [24, 240] {
             let prompt = BaseCompletionPromptRenderer.prompt(
-                prefixText: prefix, applicationName: "Google Chrome", userName: nil,
+                prefixText: prefix, userName: nil,
                 surfaceContext: surface, contextBudget: prefix.count + availableSurfaceCharacters
             )
             XCTAssertTrue(prompt.hasSuffix("\n\n" + prefix), "metadata must not displace or normalize the caret prefix")
@@ -299,7 +308,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
         for testCase in cases {
             let prompt = BaseCompletionPromptRenderer.prompt(
                 prefixText: "abcd",
-                applicationName: "Notes",
                 userName: nil,
                 languageInstruction: "Write in English.",
                 clipboardContext: "zoom link",
@@ -313,7 +321,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
         let prefix = "Hi team,\n\nAgenda:\n\t- "
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: prefix,
-            applicationName: "Notes",
             userName: nil,
             languageInstruction: "Write in English.",
             tokenBudget: 100
@@ -328,7 +335,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
         XCTAssertGreaterThan(prefix.count, 2400)
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: prefix,
-            applicationName: "Pages",
             userName: nil,
             languageInstruction: "Write in English.",
             tokenBudget: SuggestionConfiguration.standard.llamaPromptTokenBudget
@@ -339,7 +345,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
     func test_styleAndLanguageConditionWithoutNamingTheWriterAtAnOpening() {
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: "Hi team,",
-            applicationName: "Mail",
             userName: "Jacob",
             customRules: ["friendly", "professional"],
             languageInstruction: "Write in English."
@@ -354,7 +359,6 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
     func test_writerIsNamedOnlyWhereTheCaretFollowsAValediction() {
         let signing = BaseCompletionPromptRenderer.prompt(
             prefixText: "Could you add the budget numbers before Friday?\n\nThanks again,\n",
-            applicationName: "Mail",
             userName: "Jacob"
         )
         XCTAssertTrue(signing.contains("Written by Jacob."))
@@ -362,7 +366,7 @@ final class BaseCompletionPromptRendererTests: XCTestCase {
         XCTAssertTrue(signing.hasSuffix("Thanks again,\n"))
 
         for prefix in ["", "Hi", "Thanks for", "I will forward the draft to", "the rest of the"] {
-            let prompt = BaseCompletionPromptRenderer.prompt(prefixText: prefix, applicationName: "Mail", userName: "Jacob")
+            let prompt = BaseCompletionPromptRenderer.prompt(prefixText: prefix, userName: "Jacob")
             XCTAssertFalse(prompt.contains("Jacob"), "the name must not condition \(prefix.debugDescription)")
         }
     }

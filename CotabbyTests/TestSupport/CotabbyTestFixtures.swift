@@ -25,6 +25,7 @@ enum CotabbyTestFixtures {
         observedContentEdges: ObservedContentEdges? = nil,
         precedingText: String = "Hello",
         trailingText: String = "",
+        trailingTextUnavailable: Bool = false,
         selection: NSRange? = nil,
         isSecure: Bool = false,
         isIntegratedTerminal: Bool = false,
@@ -55,6 +56,7 @@ enum CotabbyTestFixtures {
             observedContentEdges: observedContentEdges,
             precedingText: precedingText,
             trailingText: trailingText,
+            trailingTextUnavailable: trailingTextUnavailable,
             selection: resolvedSelection,
             isSecure: isSecure,
             isIntegratedTerminal: isIntegratedTerminal,
@@ -66,6 +68,20 @@ enum CotabbyTestFixtures {
             fieldName: fieldName,
             hostMarkedTextRange: hostMarkedTextRange,
             formCounterpart: formCounterpart
+        )
+    }
+
+    /// The published focus state for a field: the app identity always comes from the field itself,
+    /// so a test cannot build a snapshot whose app and context disagree.
+    static func focusSnapshot(
+        for context: FocusedInputSnapshot,
+        capability: FocusCapability = .supported
+    ) -> FocusSnapshot {
+        FocusSnapshot(
+            applicationName: context.applicationName,
+            bundleIdentifier: context.bundleIdentifier,
+            capability: capability,
+            context: context
         )
     }
 
@@ -118,12 +134,19 @@ enum CotabbyTestFixtures {
     }
 
     static func suggestionRequest(
+        applicationName: String = "TestApp",
+        bundleIdentifier: String = "com.example.TestApp",
+        processIdentifier: Int32 = 123,
+        elementIdentifier: String = "field",
+        inputFrameRect: CGRect? = CGRect(x: 0, y: 0, width: 240, height: 32),
         prefixText: String = "Hello",
         prompt: String = "PROMPT",
         precedingText: String? = nil,
         trailingText: String = "",
         generation: UInt64 = 1,
         maxPredictionTokens: Int = 8,
+        topK: Int = 20,
+        maxSuffixCharacters: Int = 192,
         completionLengthInstruction: String = "Return only the next few words.",
         userName: String? = nil,
         customRules: [String] = [],
@@ -132,10 +155,16 @@ enum CotabbyTestFixtures {
         clipboardContext: String? = nil,
         visualContextSummary: String? = nil,
         historyExamples: [String] = [],
+        surfaceContext: SurfaceContext? = nil,
         isMultiLineEnabled: Bool = false
     ) -> SuggestionRequest {
         let resolvedPrecedingText = precedingText ?? prefixText
         let context = focusedInputContext(
+            applicationName: applicationName,
+            bundleIdentifier: bundleIdentifier,
+            processIdentifier: processIdentifier,
+            elementIdentifier: elementIdentifier,
+            inputFrameRect: inputFrameRect,
             precedingText: resolvedPrecedingText,
             trailingText: trailingText,
             generation: generation
@@ -148,12 +177,12 @@ enum CotabbyTestFixtures {
             generation: generation,
             maxPredictionTokens: maxPredictionTokens,
             temperature: 0.1,
-            topK: 20,
+            topK: topK,
             topP: 0.7,
             minP: 0.08,
             repetitionPenalty: 1.05,
             randomSeed: 42,
-            maxSuffixCharacters: 192,
+            maxSuffixCharacters: maxSuffixCharacters,
             completionLengthInstruction: completionLengthInstruction,
             userName: userName,
             customRules: customRules,
@@ -161,6 +190,7 @@ enum CotabbyTestFixtures {
             languageInstruction: languageInstruction,
             clipboardContext: clipboardContext,
             visualContextSummary: visualContextSummary,
+            surfaceContext: surfaceContext,
             historyExamples: historyExamples,
             isMultiLineEnabled: isMultiLineEnabled
         )
@@ -193,7 +223,8 @@ enum CotabbyTestFixtures {
         isCaretAtEndOfLine: Bool = true,
         observedCharWidth: CGFloat? = nil,
         isRightToLeft: Bool = false,
-        observedContentEdges: ObservedContentEdges? = nil
+        observedContentEdges: ObservedContentEdges? = nil,
+        isCaretLineVerticallyUncalibrated: Bool = false
     ) -> SuggestionOverlayGeometry {
         SuggestionOverlayGeometry(
             caretRect: caretRect,
@@ -202,33 +233,26 @@ enum CotabbyTestFixtures {
             isCaretAtEndOfLine: isCaretAtEndOfLine,
             observedCharWidth: observedCharWidth,
             isRightToLeft: isRightToLeft,
-            observedContentEdges: observedContentEdges
+            observedContentEdges: observedContentEdges,
+            isCaretLineVerticallyUncalibrated: isCaretLineVerticallyUncalibrated
         )
     }
 
     static func focusCapabilityCandidate(
-        elementIdentifier: String = "candidate",
-        role: String = "AXTextField",
-        subrole: String? = nil,
         editableHintScore: Int = 0,
         hasStrongEditabilitySignal: Bool = true,
         isKnownReadOnlyRole: Bool = false,
         hasTextValue: Bool = true,
         hasSelectionRange: Bool = true,
-        hasCaretBounds: Bool = true,
-        isSecure: Bool = false
+        hasCaretBounds: Bool = true
     ) -> FocusCapabilityCandidate {
         FocusCapabilityCandidate(
-            elementIdentifier: elementIdentifier,
-            role: role,
-            subrole: subrole,
             editableHintScore: editableHintScore,
             hasStrongEditabilitySignal: hasStrongEditabilitySignal,
             isKnownReadOnlyRole: isKnownReadOnlyRole,
             hasTextValue: hasTextValue,
             hasSelectionRange: hasSelectionRange,
-            hasCaretBounds: hasCaretBounds,
-            isSecure: isSecure
+            hasCaretBounds: hasCaretBounds
         )
     }
 
@@ -282,6 +306,7 @@ enum CotabbyTestFixtures {
         enabledSpellingDictionaryCodes: [String] = SpellingDictionaryCatalog.defaultEnabledCodes,
         automaticallyFixTypos: Bool = false,
         doubleTapAcceptsEntireSuggestion: Bool = false,
+        tabLeavesSingleLineFields: Bool = false,
         fullAcceptanceOverrideBundleIdentifiers: Set<String> = []
     ) -> SuggestionSettingsSnapshot {
         SuggestionSettingsSnapshot(
@@ -318,6 +343,7 @@ enum CotabbyTestFixtures {
             enabledSpellingDictionaryCodes: enabledSpellingDictionaryCodes,
             automaticallyFixTypos: automaticallyFixTypos,
             doubleTapAcceptsEntireSuggestion: doubleTapAcceptsEntireSuggestion,
+            tabLeavesSingleLineFields: tabLeavesSingleLineFields,
             fullAcceptanceOverrideBundleIdentifiers: fullAcceptanceOverrideBundleIdentifiers
         )
     }

@@ -12,14 +12,12 @@ import XCTest
 final class FileLogHandlerTests: XCTestCase {
     private var directory: URL!
 
-    override func setUp() {
-        super.setUp()
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        directory = try makeTemporaryDirectory()
     }
 
     override func tearDown() {
-        try? FileManager.default.removeItem(at: directory)
         directory = nil
         super.tearDown()
     }
@@ -29,8 +27,8 @@ final class FileLogHandlerTests: XCTestCase {
     private var logURL: URL { directory.appendingPathComponent("cotabby.jsonl") }
     private var rotatedURL: URL { directory.appendingPathComponent("cotabby.jsonl.1") }
 
-    private func makeWriter(cap: UInt64? = nil) -> FileLogWriter {
-        FileLogWriter(sizeCapBytes: cap, fileURL: logURL)
+    private func makeWriter(cap: UInt64 = JSONLFileWriter.defaultSizeCapBytes) -> JSONLFileWriter {
+        JSONLFileWriter(fileName: "cotabby.jsonl", sizeCapBytes: cap, fileURL: logURL)
     }
 
     private func emit(
@@ -116,8 +114,8 @@ final class FileLogHandlerTests: XCTestCase {
     }
 
     func test_log_derivesCategoryFromTheThirdLabelComponent() throws {
-        // Mirrors OSLogHandler so the JSON `category` matches Console.app. `maxSplits: 2` keeps any
-        // deeper components joined; labels without the reverse-DNS shape pass through unchanged.
+        // The same rule names OSLogHandler's category, so the JSON `category` matches Console.app.
+        // Deeper components stay joined; labels without the reverse-DNS shape pass through unchanged.
         let cases: [(label: String, category: String)] = [
             ("com.cotabby.runtime", "runtime"),
             ("com.cotabby.runtime.decode", "runtime.decode"),
@@ -237,7 +235,7 @@ final class FileLogHandlerTests: XCTestCase {
             .appendingPathComponent("deeper", isDirectory: true)
             .appendingPathComponent("cotabby.jsonl")
 
-        FileLogWriter(sizeCapBytes: nil, fileURL: nestedURL).write("hello\n")
+        JSONLFileWriter(fileName: "cotabby.jsonl", fileURL: nestedURL).write("hello\n")
 
         XCTAssertEqual(lines(of: nestedURL), ["hello"])
     }

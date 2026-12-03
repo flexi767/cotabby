@@ -10,7 +10,7 @@ extension SuggestionCoordinator {
         // Post-acceptance speculation has its own publication contract and is kept separate.
         guard settingsSnapshot.predictAheadWhileTyping,
               settingsSnapshot.selectedEngine != .openAICompatible,
-              pendingSpeculativeContext == nil, !request.context.isSecure,
+              speculativeBet == .idle, !request.context.isSecure,
               request.context.selection.length == 0,
               !userDefaults.bool(forKey: Self.speculativePrefetchDisabledDefaultsKey) else { return }
         // Apple's first snapshot can arrive near the end of a short completion. Retaining a
@@ -35,8 +35,7 @@ extension SuggestionCoordinator {
         guard var candidate = typingPrediction, let raw = focusModel.snapshot.context,
               candidate.append(characters, in: raw, at: ProcessInfo.processInfo.systemUptime) else { return false }
         typingPrediction = candidate
-        delayedStreamPresentation?.cancel()
-        delayedStreamPresentation = nil
+        cancelDelayedStreamPresentation()
         // A previous partial was measured from an earlier caret. Reset only display monotonicity;
         // request identity and the finalization guard must survive the user's matching letters.
         suggestionStreamingState.resetRenderedText()
@@ -67,6 +66,9 @@ extension SuggestionCoordinator {
     /// presentation; the hidden buffer still lets a complete answer survive intervening typing.
     func receiveTypingPartial(_ result: SuggestionResult, workID: UInt64, showPartials: Bool) {
         guard workController.isCurrent(workID) else { return }
+        engineLatency.recordFirstText(
+            milliseconds: Int((result.latency * 1_000).rounded()), engine: settingsSnapshot.selectedEngine, workID: workID
+        )
         if var candidate = typingPrediction {
             guard !candidate.isFinal, result.generation == candidate.context.generation else { return }
             guard candidate.receive(result, final: false) else {
@@ -130,7 +132,7 @@ extension SuggestionCoordinator {
                 }
                 // Delivery itself proved publication. Retire any scheduled validator so it
                 // cannot wake after the candidate is cleared and launch a duplicate request.
-                hostPublishPollGeneration &+= 1
+                cancelHostPublishPoll()
                 clearTypingPrediction()
                 if consumed > 0 {
                     logStage("typing-prediction-reused", workID: workID, generation: live.generation,

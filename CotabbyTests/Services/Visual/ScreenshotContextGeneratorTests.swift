@@ -53,12 +53,9 @@ final class ScreenshotContextGeneratorTests: XCTestCase {
 
     func test_generateContext_ocrTextIsCappedAndSanitized() async throws {
         let configuration = makeConfiguration(maxSummaryCharacters: 60)
-        let generator = makeGenerator(
-            extracted: extracted(text: "gLVWrt bDokE 54tbdbDX\n\(Self.meaningfulLine)"),
-            configuration: configuration
-        )
+        let generator = makeGenerator(extracted: extracted(text: "gLVWrt bDokE 54tbdbDX\n\(Self.meaningfulLine)"))
 
-        let excerpt = try await generator.generateContext(for: makeSnapshot())
+        let excerpt = try await generator.generateContext(for: makeSnapshot(), configuration: configuration)
 
         XCTAssertLessThanOrEqual(excerpt.text.count, configuration.maxSummaryCharacters)
         XCTAssertFalse(excerpt.text.contains("gLVWrt"))
@@ -79,11 +76,13 @@ final class ScreenshotContextGeneratorTests: XCTestCase {
             extracted: extracted([
                 OCRTextHygiene.OCRLine(text: "The quarterly report is due on Friday afternoon.", confidence: 0.2),
                 OCRTextHygiene.OCRLine(text: "Please review the attached budget spreadsheet carefully.", confidence: 0.95)
-            ]),
-            configuration: makeConfiguration(maxSummaryCharacters: 200)
+            ])
         )
 
-        let excerpt = try await generator.generateContext(for: makeSnapshot())
+        let excerpt = try await generator.generateContext(
+            for: makeSnapshot(),
+            configuration: makeConfiguration(maxSummaryCharacters: 200)
+        )
 
         XCTAssertFalse(excerpt.text.contains("quarterly report"))
         XCTAssertTrue(excerpt.text.contains("budget spreadsheet"))
@@ -95,7 +94,7 @@ final class ScreenshotContextGeneratorTests: XCTestCase {
 
         _ = try await generator.generateContext(
             for: makeSnapshot(),
-            configuration: nil,
+            configuration: .default,
             onStatusChange: { recorder.statuses.append($0) }
         )
 
@@ -109,106 +108,25 @@ final class ScreenshotContextGeneratorTests: XCTestCase {
         let extractor = CountingTextExtractor(extracted: extracted(text: Self.meaningfulLine))
         let generator = ScreenshotContextGenerator(
             screenshotService: RecordingScreenshotCapture(image: makeImage()),
-            textExtractor: extractor,
-            configuration: .default
+            textExtractor: extractor
         )
 
-        let first = try await generator.generateContext(for: makeSnapshot())
-        let second = try await generator.generateContext(for: makeSnapshot())
+        let first = try await generator.generateContext(for: makeSnapshot(), configuration: .default)
+        let second = try await generator.generateContext(for: makeSnapshot(), configuration: .default)
 
         XCTAssertEqual(extractor.extractionCount, 1, "Pixel-identical recaptures must skip the Vision pass.")
         XCTAssertEqual(first.text, second.text, "A cache hit must produce the same excerpt as a fresh OCR.")
     }
 
-    // MARK: - Focused field exclusion
-
-    /// The lower half of a 4x4 image is the "field" (Vision coordinates, origin bottom left).
-    private static let lowerHalf = CGRect(x: 0, y: 0, width: 1, height: 0.5)
-
-    private func makeImage(gray: CGFloat, fieldGray: CGFloat) -> CGImage {
-        let context = CGContext(
-            data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16,
-            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        )!
-        context.setFillColor(CGColor(gray: gray, alpha: 1))
-        context.fill(CGRect(x: 0, y: 2, width: 4, height: 2))
-        // CGContext draws with a bottom-left origin, so y 0..<2 is the lower half of the image.
-        context.setFillColor(CGColor(gray: fieldGray, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: 4, height: 2))
-        return context.makeImage()!
-    }
-
-    func test_pixelHashIgnoresOnlyTheExcludedField() {
-        let base = makeImage(gray: 1, fieldGray: 0.2)
-        let typedInField = makeImage(gray: 1, fieldGray: 0.7)
-        let changedOutside = makeImage(gray: 0.5, fieldGray: 0.2)
-
-        XCTAssertEqual(
-            ScreenshotContextGenerator.pixelHash(of: base, excluding: Self.lowerHalf),
-            ScreenshotContextGenerator.pixelHash(of: typedInField, excluding: Self.lowerHalf)
-        )
-        XCTAssertNotEqual(
-            ScreenshotContextGenerator.pixelHash(of: base, excluding: Self.lowerHalf),
-            ScreenshotContextGenerator.pixelHash(of: changedOutside, excluding: Self.lowerHalf)
-        )
-        XCTAssertNotEqual(
-            ScreenshotContextGenerator.pixelHash(of: base),
-            ScreenshotContextGenerator.pixelHash(of: typedInField),
-            "Without a field every pixel still counts"
-        )
-    }
-
-    func test_typingInTheFieldReusesTheExtraction() async throws {
-        let extractor = CountingTextExtractor(extracted: extracted(text: Self.meaningfulLine))
-        let capture = RecordingScreenshotCapture(image: makeImage(gray: 1, fieldGray: 0.2))
-        capture.fieldBounds = Self.lowerHalf
-        let generator = ScreenshotContextGenerator(screenshotService: capture, textExtractor: extractor, configuration: .default)
-
-        _ = try await generator.generateContext(for: makeSnapshot())
-        capture.image = makeImage(gray: 1, fieldGray: 0.7)
-        _ = try await generator.generateContext(for: makeSnapshot())
-
-        XCTAssertEqual(extractor.extractionCount, 1, "Only the field changed: no new Vision pass")
-    }
-
-    func test_ocrLinesInsideTheFieldAreDropped() {
-        let inField = OCRTextHygiene.OCRLine(text: "my half-typed draft", confidence: 1,
-                                             boundingBox: CGRect(x: 0.1, y: 0.1, width: 0.5, height: 0.1))
-        let above = OCRTextHygiene.OCRLine(text: "a message above", confidence: 1,
-                                           boundingBox: CGRect(x: 0.1, y: 0.7, width: 0.5, height: 0.1))
-        let noBox = OCRTextHygiene.OCRLine(text: "no geometry", confidence: 1)
-
-        XCTAssertEqual(ScreenshotContextGenerator.lines([inField, above, noBox], outside: Self.lowerHalf), [above, noBox])
-        XCTAssertEqual(ScreenshotContextGenerator.lines([inField, above], outside: nil), [inField, above])
-    }
-
-    func test_theFocusedFieldIsAlwaysExcluded() {
-        let window = CGRect(x: 100, y: 100, width: 1000, height: 800)
-        let composer = CGRect(x: 200, y: 750, width: 600, height: 80)
-        let documentEditor = CGRect(x: 100, y: 150, width: 1000, height: 700)
-        let elsewhere = CGRect(x: 2000, y: 2000, width: 100, height: 20)
-
-        let bounds = WindowScreenshotService.excludedFieldBounds(field: composer, sourceRect: window)
-        XCTAssertNotNil(bounds)
-        XCTAssertEqual(bounds?.minY ?? -1, 1 - (834.0 - 100) / 800, accuracy: 0.001, "Vision y runs bottom-up")
-        // The writer's own text is known from Accessibility, even in a full-window editor.
-        XCTAssertNotNil(WindowScreenshotService.excludedFieldBounds(field: documentEditor, sourceRect: window))
-        XCTAssertNil(WindowScreenshotService.excludedFieldBounds(field: elsewhere, sourceRect: window))
-    }
-
     func test_generateContext_cacheHoldsTheFourMostRecentCrops() async throws {
         let extractor = CountingTextExtractor(extracted: extracted(text: Self.meaningfulLine))
         let capture = RecordingScreenshotCapture(image: makeImage())
-        let generator = ScreenshotContextGenerator(
-            screenshotService: capture,
-            textExtractor: extractor,
-            configuration: .default
-        )
+        let generator = ScreenshotContextGenerator(screenshotService: capture, textExtractor: extractor)
 
         // Width is mixed into the pixel hash, so each width is a distinct cache key.
         func generate(width: Int) async throws {
             capture.image = makeImage(width: width)
-            _ = try await generator.generateContext(for: makeSnapshot())
+            _ = try await generator.generateContext(for: makeSnapshot(), configuration: .default)
         }
 
         for width in 1...5 {
@@ -223,6 +141,110 @@ final class ScreenshotContextGeneratorTests: XCTestCase {
         XCTAssertEqual(extractor.extractionCount, 6, "Recent crops stay cached")
     }
 
+    // MARK: - Focused field exclusion
+
+    /// A composer across the bottom quarter of the middle half of a 40x20 capture: pixel columns
+    /// 10..<30 and rows 15..<20 counted from the top, or y 0...5 in the bitmap context's coordinates.
+    private static let composer = FocusedFieldScreenRegion(bounds: CGRect(x: 0.25, y: 0, width: 0.5, height: 0.25))!
+    private static let conversationLine =
+        OCRTextHygiene.OCRLine(text: meaningfulLine, confidence: 0.9, boundingBox: CGRect(x: 0.1, y: 0.6, width: 0.8, height: 0.05))
+
+    /// The composer's own text as Vision reads it, centered inside `composer`.
+    private static func typedLine(_ text: String) -> OCRTextHygiene.OCRLine {
+        OCRTextHygiene.OCRLine(text: text, confidence: 0.9, boundingBox: CGRect(x: 0.3, y: 0.1, width: 0.3, height: 0.05))
+    }
+
+    func test_generateContext_dropsTheFieldsOwnLineThatTheEchoStripMisses() async throws {
+        // The screenshot lands a keystroke after the snapshot ("Screen Recording"), so the typed
+        // line is not a substring of the field text. Only its position identifies it, in both the
+        // local (selector) and endpoint (hygiene) profiles; without a region it leaks through.
+        let lines = [Self.conversationLine, Self.typedLine("Screen Recording permission")]
+        for configuration in [VisualContextConfiguration.local, .default] {
+            for region in [Self.composer, nil] {
+                let capture = RecordingScreenshotCapture(image: makeImage(width: 40, height: 20))
+                capture.fieldRegion = region
+                let generator = ScreenshotContextGenerator(
+                    screenshotService: capture,
+                    textExtractor: StubTextExtractor(result: .success(extracted(lines)))
+                )
+
+                let excerpt = try await generator.generateContext(for: makeSnapshot(), configuration: configuration)
+
+                XCTAssertTrue(excerpt.text.contains("GeneralPaneView"))
+                XCTAssertEqual(excerpt.text.contains("permission"), region == nil, "\(configuration) region=\(String(describing: region))")
+            }
+        }
+    }
+
+    func test_generateContext_typingInsideTheFieldReusesOCRAndKeepsTheExcerptIdentical() async throws {
+        // Vision would read the new keystrokes, but the recapture differs only inside the field,
+        // so it must not reach Vision at all: the excerpt stays byte-identical and the suggestion
+        // coordinator sees no change to treat as navigation.
+        let extractor = SequencedTextExtractor([
+            extracted([Self.conversationLine, Self.typedLine("Screen Recording permission")]),
+            extracted([Self.conversationLine, Self.typedLine("Screen Recording permission is required")])
+        ])
+        let capture = RecordingScreenshotCapture(image: makeImage(width: 40, height: 20))
+        capture.fieldRegion = Self.composer
+        let generator = ScreenshotContextGenerator(screenshotService: capture, textExtractor: extractor)
+
+        let first = try await generator.generateContext(for: makeSnapshot(), configuration: .local)
+        capture.image = makeImage(width: 40, height: 20, painting: CGRect(x: 12, y: 1, width: 10, height: 3))
+        let second = try await generator.generateContext(
+            for: makeSnapshot(precedingText: "Screen Recording permission"),
+            configuration: .local
+        )
+
+        XCTAssertEqual(extractor.extractionCount, 1, "A typing-only recapture must reuse the previous OCR")
+        XCTAssertEqual(first.text, second.text)
+
+        // Control: the same keystroke pixels are a real change when no field region is known.
+        capture.fieldRegion = nil
+        capture.image = makeImage(width: 40, height: 20)
+        _ = try await generator.generateContext(for: makeSnapshot(), configuration: .local)
+        capture.image = makeImage(width: 40, height: 20, painting: CGRect(x: 12, y: 1, width: 10, height: 3))
+        _ = try await generator.generateContext(for: makeSnapshot(), configuration: .local)
+        XCTAssertEqual(extractor.extractionCount, 3)
+    }
+
+    func test_generateContext_aChangeOutsideTheFieldStillReachesTheExcerpt() async throws {
+        // Navigation intent: a different conversation above the composer must re-run OCR and
+        // change the excerpt even while the field is excluded.
+        let newMessage = "Please review the attached budget spreadsheet before the meeting"
+        let extractor = SequencedTextExtractor([
+            extracted([Self.conversationLine, Self.typedLine("Screen Recording permission")]),
+            extracted([
+                OCRTextHygiene.OCRLine(text: newMessage, confidence: 0.9, boundingBox: Self.conversationLine.boundingBox),
+                Self.typedLine("Screen Recording permission")
+            ])
+        ])
+        let capture = RecordingScreenshotCapture(image: makeImage(width: 40, height: 20))
+        capture.fieldRegion = Self.composer
+        let generator = ScreenshotContextGenerator(screenshotService: capture, textExtractor: extractor)
+
+        _ = try await generator.generateContext(for: makeSnapshot(), configuration: .local)
+        capture.image = makeImage(width: 40, height: 20, painting: CGRect(x: 2, y: 10, width: 10, height: 6))
+        let second = try await generator.generateContext(for: makeSnapshot(), configuration: .local)
+
+        XCTAssertEqual(extractor.extractionCount, 2)
+        XCTAssertEqual(second.text, newMessage)
+    }
+
+    func test_generateContext_aMovedFieldMissesTheCache() async throws {
+        // Cached lines are only ever judged against the field geometry they were recognized with:
+        // a composer that grew by a line re-runs OCR even if nothing outside it changed.
+        let extractor = CountingTextExtractor(extracted: extracted([Self.conversationLine]))
+        let capture = RecordingScreenshotCapture(image: makeImage(width: 40, height: 20))
+        capture.fieldRegion = Self.composer
+        let generator = ScreenshotContextGenerator(screenshotService: capture, textExtractor: extractor)
+
+        _ = try await generator.generateContext(for: makeSnapshot(), configuration: .local)
+        capture.fieldRegion = FocusedFieldScreenRegion(bounds: CGRect(x: 0.25, y: 0, width: 0.5, height: 0.35))
+        _ = try await generator.generateContext(for: makeSnapshot(), configuration: .local)
+
+        XCTAssertEqual(extractor.extractionCount, 2)
+    }
+
     // MARK: - OCR-empty fallback to the window title
 
     func test_generateContext_noRecognizedTextFallsBackToTheWindowTitle() async throws {
@@ -233,7 +255,7 @@ final class ScreenshotContextGeneratorTests: XCTestCase {
             windowTitle: "Quarterly budget review draft for the finance meeting"
         )
 
-        let excerpt = try await generator.generateContext(for: makeSnapshot())
+        let excerpt = try await generator.generateContext(for: makeSnapshot(), configuration: .default)
 
         XCTAssertTrue(excerpt.text.contains("Quarterly budget review"))
     }
@@ -268,11 +290,30 @@ final class ScreenshotContextGeneratorTests: XCTestCase {
 
     func test_generateContext_screenshotErrorSurfacesAsUnavailableAndSkipsOCR() async {
         let capture = RecordingScreenshotCapture(image: makeImage())
+        capture.error = WindowScreenshotError.captureFailed("no bounds")
+        let extractor = CountingTextExtractor(extracted: extracted(text: Self.meaningfulLine))
+        let generator = ScreenshotContextGenerator(screenshotService: capture, textExtractor: extractor)
+
+        await assertUnavailable(generator, containing: "Unable to capture the frontmost window screenshot: no bounds")
+        XCTAssertEqual(extractor.extractionCount, 0)
+    }
+
+    func test_generateContext_missingScreenRecordingPermissionIsItsOwnError() async {
+        // The coordinator parks a session on this case and restarts it on a grant, so it must not
+        // be folded into the generic "unavailable" outcome.
+        let capture = RecordingScreenshotCapture(image: makeImage())
         capture.error = WindowScreenshotError.screenRecordingPermissionMissing
         let extractor = CountingTextExtractor(extracted: extracted(text: Self.meaningfulLine))
         let generator = ScreenshotContextGenerator(screenshotService: capture, textExtractor: extractor)
 
-        await assertUnavailable(generator, containing: "Screen Recording permission is required")
+        do {
+            _ = try await generator.generateContext(for: makeSnapshot(), configuration: .default)
+            XCTFail("Expected a permission error")
+        } catch ScreenshotContextGenerationError.permissionMissing(let message) {
+            XCTAssertEqual(message, "Screen Recording permission is required to capture screenshot context.")
+        } catch {
+            XCTFail("Expected .permissionMissing, got \(error)")
+        }
         XCTAssertEqual(extractor.extractionCount, 0)
     }
 
@@ -301,7 +342,7 @@ final class ScreenshotContextGeneratorTests: XCTestCase {
     }
 
     private func extracted(_ lines: [OCRTextHygiene.OCRLine]) -> ExtractedScreenText {
-        ExtractedScreenText(text: lines.map(\.text).joined(separator: "\n"), lineCount: lines.count, lines: lines)
+        ExtractedScreenText(text: lines.map(\.text).joined(separator: "\n"), lines: lines)
     }
 
     /// Mirrors the real extractor: one OCR line per text line, with a confidence above the hygiene
@@ -313,22 +354,17 @@ final class ScreenshotContextGeneratorTests: XCTestCase {
         )
     }
 
-    private func makeGenerator(
-        extracted: ExtractedScreenText,
-        configuration: VisualContextConfiguration = .default
-    ) -> ScreenshotContextGenerator {
+    private func makeGenerator(extracted: ExtractedScreenText) -> ScreenshotContextGenerator {
         ScreenshotContextGenerator(
             screenshotService: RecordingScreenshotCapture(image: makeImage()),
-            textExtractor: StubTextExtractor(result: .success(extracted)),
-            configuration: configuration
+            textExtractor: StubTextExtractor(result: .success(extracted))
         )
     }
 
     private func makeGenerator(extractionError: Error, windowTitle: String?) -> ScreenshotContextGenerator {
         ScreenshotContextGenerator(
             screenshotService: RecordingScreenshotCapture(image: makeImage(), windowTitle: windowTitle),
-            textExtractor: StubTextExtractor(result: .failure(extractionError)),
-            configuration: .default
+            textExtractor: StubTextExtractor(result: .failure(extractionError))
         )
     }
 
@@ -339,7 +375,7 @@ final class ScreenshotContextGeneratorTests: XCTestCase {
         line: UInt = #line
     ) async {
         do {
-            _ = try await generator.generateContext(for: makeSnapshot())
+            _ = try await generator.generateContext(for: makeSnapshot(), configuration: .default)
             XCTFail("Expected unavailable", file: file, line: line)
         } catch ScreenshotContextGenerationError.unavailable(let message) {
             XCTAssertTrue(message.contains(expectedMessage), "Got: \(message)", file: file, line: line)
@@ -354,7 +390,7 @@ final class ScreenshotContextGeneratorTests: XCTestCase {
         line: UInt = #line
     ) async {
         do {
-            _ = try await generator.generateContext(for: makeSnapshot())
+            _ = try await generator.generateContext(for: makeSnapshot(), configuration: .default)
             XCTFail("Expected failure", file: file, line: line)
         } catch ScreenshotContextGenerationError.failed {
             // Errors outside the capture/OCR vocabularies keep their distinct "failed" classification.
@@ -363,7 +399,7 @@ final class ScreenshotContextGeneratorTests: XCTestCase {
         }
     }
 
-    private func makeSnapshot() -> FocusedInputSnapshot {
+    private func makeSnapshot(precedingText: String = "Screen Recording") -> FocusedInputSnapshot {
         CotabbyTestFixtures.focusedInputSnapshot(
             applicationName: "Xcode",
             bundleIdentifier: "com.apple.dt.Xcode",
@@ -371,22 +407,28 @@ final class ScreenshotContextGeneratorTests: XCTestCase {
             role: "AXTextArea",
             caretRect: CGRect(x: 140, y: 420, width: 2, height: 18),
             inputFrameRect: CGRect(x: 100, y: 380, width: 600, height: 120),
-            precedingText: "Screen Recording"
+            precedingText: precedingText
         )
     }
 
-    private func makeImage(width: Int = 1) -> CGImage {
+    /// A white image, optionally with one black rectangle in bitmap-context coordinates (origin at
+    /// the bottom-left, the same orientation as Vision's normalized boxes).
+    private func makeImage(width: Int = 1, height: Int = 1, painting blackRect: CGRect? = nil) -> CGImage {
         let context = CGContext(
             data: nil,
             width: width,
-            height: 1,
+            height: height,
             bitsPerComponent: 8,
             bytesPerRow: width * 4,
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         )!
         context.setFillColor(CGColor(gray: 1, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: width, height: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        if let blackRect {
+            context.setFillColor(CGColor(gray: 0, alpha: 1))
+            context.fill(blackRect)
+        }
         return context.makeImage()!
     }
 }
@@ -396,7 +438,7 @@ final class ScreenshotContextGeneratorTests: XCTestCase {
 private final class RecordingScreenshotCapture: WindowScreenshotCapturing {
     var image: CGImage
     let windowTitle: String?
-    var fieldBounds: CGRect?
+    var fieldRegion: FocusedFieldScreenRegion?
     var error: Error?
     private(set) var fullWindowRequests: [Bool] = []
 
@@ -414,7 +456,24 @@ private final class RecordingScreenshotCapture: WindowScreenshotCapturing {
         if let error {
             throw error
         }
-        return CapturedWindowScreenshot(image: image, windowTitle: windowTitle, fieldBounds: fieldBounds)
+        return CapturedWindowScreenshot(image: image, windowTitle: windowTitle, fieldRegion: fieldRegion)
+    }
+}
+
+/// Returns its extractions in order (repeating the last), the way Vision would re-read a changed
+/// field, and counts passes so a cache hit is visible as a skipped result.
+@MainActor
+private final class SequencedTextExtractor: ScreenTextExtracting {
+    private let results: [ExtractedScreenText]
+    private(set) var extractionCount = 0
+
+    init(_ results: [ExtractedScreenText]) {
+        self.results = results
+    }
+
+    func extractText(from image: CGImage) async throws -> ExtractedScreenText {
+        defer { extractionCount += 1 }
+        return results[min(extractionCount, results.count - 1)]
     }
 }
 

@@ -1,13 +1,12 @@
 import Foundation
 
 /// File overview:
-/// Shared value types for runtime bootstrap, model selection, diagnostics, and runtime errors.
+/// Shared value types for runtime bootstrap, model selection, generation options, and runtime errors.
 /// These types keep runtime state serializable, testable, and separate from the service layer.
 ///
 /// Human-readable lifecycle states surfaced to the UI during runtime bootstrap.
 enum RuntimeBootstrapState: Equatable, Sendable {
     case idle
-    case starting(String)
     case loading(String)
     case ready(String)
     case failed(String)
@@ -16,8 +15,7 @@ enum RuntimeBootstrapState: Equatable, Sendable {
         switch self {
         case .idle:
             return "Idle"
-        case .starting(let detail),
-            .loading(let detail),
+        case .loading(let detail),
             .ready(let detail),
             .failed(let detail):
             return detail
@@ -44,10 +42,9 @@ struct RuntimeModelOption: Equatable, Hashable, Sendable, Identifiable {
 
     var id: String { filename }
     var displayName: String { RuntimeModelCatalog.displayName(for: filename) }
-    var actualModelName: String { filename }
 }
 
-/// Downloadable model metadata used by onboarding and menu-based model installation.
+/// Downloadable model metadata used by onboarding and the Settings model catalog.
 /// The source URL is the transfer identity, while `filename` is the flat on-disk destination.
 /// Keeping those identities separate prevents repositories that publish the same leaf filename
 /// from sharing pause, cancellation, or resume state.
@@ -65,15 +62,9 @@ struct DownloadableRuntimeModel: Equatable, Hashable, Sendable, Identifiable {
     /// rationale as `expectedSizeBytes`. HuggingFace exposes this as the
     /// `x-linked-etag` response header on its CDN URLs.
     let sha256: String?
-    let alternateFilenames: [String]
 
     var id: String { downloadURL.absoluteString }
-    var actualModelName: String { filename }
     var approximateSizeLabel: String { String(format: "~%.1f GB", approximateSizeInGigabytes) }
-
-    var allKnownFilenames: [String] {
-        [filename] + alternateFilenames
-    }
 
     init(
         filename: String,
@@ -81,8 +72,7 @@ struct DownloadableRuntimeModel: Equatable, Hashable, Sendable, Identifiable {
         downloadURL: URL,
         approximateSizeInGigabytes: Double,
         expectedSizeBytes: Int64? = nil,
-        sha256: String? = nil,
-        alternateFilenames: [String] = []
+        sha256: String? = nil
     ) {
         self.filename = filename
         self.displayName = displayName
@@ -90,7 +80,6 @@ struct DownloadableRuntimeModel: Equatable, Hashable, Sendable, Identifiable {
         self.approximateSizeInGigabytes = approximateSizeInGigabytes
         self.expectedSizeBytes = expectedSizeBytes
         self.sha256 = sha256
-        self.alternateFilenames = alternateFilenames
     }
 }
 
@@ -100,13 +89,13 @@ enum RuntimeModelCatalog {
     static func displayName(for filename: String) -> String {
         switch filename {
         case "Qwen3.5-0.8B-Base.i1-Q6_K.gguf":
-            return "Cotabby Nano"
+            return "tabby-2-nano"
         case "Qwen3.5-2B-Base.i1-Q4_K_M.gguf":
-            return "Cotabby Mini"
+            return "tabby-2-mini"
         case "gemma-4-E2B.i1-Q6_K.gguf":
-            return "Cotabby Base"
+            return "tabby-2-base"
         case "gemma-4-E4B.i1-Q4_K_M.gguf":
-            return "Cotabby Pro"
+            return "tabby-2-pro"
         default:
             return filename
         }
@@ -238,8 +227,9 @@ struct LlamaGenerationOptions: Equatable, Sendable {
     /// autocomplete prompts carry raw user text, where such markers must stay plain text.
     var parsesSpecialTokens = false
 
-    /// Whether the engine must compute per-token log-probabilities for this generation.
-    var computesLogprob: Bool { confidenceFloor > -.infinity || measuresConfidence }
+    /// Whether the engine must compute per-token log-probabilities for this generation. They cost
+    /// two O(vocab) passes per token, so only the confidence gate and the usage log ask for them.
+    nonisolated var computesLogprob: Bool { confidenceFloor > -.infinity || measuresConfidence }
 }
 
 /// One generation's text plus the confidence signals the caller needs for suppression accounting.
@@ -259,22 +249,8 @@ struct LlamaGenerationOutput: Equatable, Sendable {
 
 /// The concrete runtime assets selected during bootstrap after checking available model files.
 struct ResolvedLlamaRuntime: Equatable, Sendable {
-    let runtimeDirectoryURL: URL
     let modelFileURL: URL
     let modelDisplayName: String
-}
-
-/// Operator-facing runtime metadata used by the menu and startup diagnostics.
-struct LlamaRuntimeDiagnostics: Equatable, Sendable {
-    var runtimeDirectoryPath: String?
-    var modelFilePath: String?
-    var backendName: String?
-    var contextWindowTokens: Int?
-    var batchSize: Int?
-    var threadCount: Int?
-    var gpuLayerCount: Int?
-    var lastLoadStatus: String?
-    var lastError: String?
 }
 
 /// Runtime failures surfaced before or during in-process generation.

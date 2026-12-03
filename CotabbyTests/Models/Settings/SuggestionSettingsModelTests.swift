@@ -10,20 +10,15 @@ import XCTest
 /// which is exactly the layer a renamed defaults key or a dropped save call would break.
 @MainActor
 final class SuggestionSettingsModelTests: XCTestCase {
-    private var suiteName: String!
     private var defaults: UserDefaults!
 
     override func setUp() {
         super.setUp()
-        suiteName = TestDefaults.uniqueSuiteName("cotabby.test.settingsModel.")
-        defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+        defaults = IsolatedUserDefaults.make()
     }
 
     override func tearDown() {
-        defaults.removePersistentDomain(forName: suiteName)
         defaults = nil
-        suiteName = nil
         super.tearDown()
     }
 
@@ -111,7 +106,7 @@ final class SuggestionSettingsModelTests: XCTestCase {
             model.setPreferredEmojiGender(.female)
             model.setAutoAcceptTrailingPunctuation(false)
             model.setFadeInSuggestions(false)
-            model.setFadeInDurationSeconds(SuggestionSettingsModel.maximumFadeInDuration)
+            model.setFadeInDurationSeconds(SuggestionSettingsStore.maximumFadeInDuration)
             model.setAcceptanceGranularity(.phrase)
             model.setSuggestInIntegratedTerminals(true)
             model.setShowIndicator(false)
@@ -123,12 +118,12 @@ final class SuggestionSettingsModelTests: XCTestCase {
             model.setGhostTextSizeMultiplier(0.8)
             model.setCustomSuggestionTextColorHex("#a1b2c3")
             model.setPowerBasedModelSwitchingEnabled(true)
-            model.setBatteryEngine(.appleIntelligence)
-            model.setBatteryModelFilename("small.gguf")
-            model.setBatteryEndpointModelName("small-endpoint")
-            model.setPluggedInEngine(.llamaOpenSource)
-            model.setPluggedInModelFilename("big.gguf")
-            model.setPluggedInEndpointModelName("big-endpoint")
+            model.setPowerProfileEngine(.appleIntelligence, for: .battery)
+            model.setPowerProfileModelFilename("small.gguf", for: .battery)
+            model.setPowerProfileEndpointModelName("small-endpoint", for: .battery)
+            model.setPowerProfileEngine(.llamaOpenSource, for: .pluggedIn)
+            model.setPowerProfileModelFilename("big.gguf", for: .pluggedIn)
+            model.setPowerProfileEndpointModelName("big-endpoint", for: .pluggedIn)
         }
 
         let reloaded = makeModel()
@@ -161,7 +156,7 @@ final class SuggestionSettingsModelTests: XCTestCase {
         XCTAssertEqual(reloaded.preferredEmojiGender, .female)
         XCTAssertFalse(reloaded.autoAcceptTrailingPunctuation)
         XCTAssertFalse(reloaded.fadeInSuggestions)
-        XCTAssertEqual(reloaded.fadeInDurationSeconds, SuggestionSettingsModel.maximumFadeInDuration, accuracy: 0.0001)
+        XCTAssertEqual(reloaded.fadeInDurationSeconds, SuggestionSettingsStore.maximumFadeInDuration, accuracy: 0.0001)
         XCTAssertEqual(reloaded.acceptanceGranularity, .phrase)
         XCTAssertTrue(reloaded.suggestInIntegratedTerminals)
         XCTAssertFalse(reloaded.showIndicator)
@@ -187,9 +182,9 @@ final class SuggestionSettingsModelTests: XCTestCase {
         // straight through a store on the same suite, so the model loads them non-default and the
         // assertions below would catch a missing line in `resetToDefaults`'s fan-out for any of them.
         let seed = SuggestionSettingsStore(userDefaults: defaults)
-        seed.saveAcceptanceKey(keyCode: 36, modifiers: [], label: "Return")
-        seed.saveFullAcceptanceKey(keyCode: 49, modifiers: [], label: "Space")
-        seed.saveGlobalToggleKey(keyCode: 47, modifiers: [], label: ".")
+        seed.saveAcceptanceKey(SuggestionShortcutBindingSettings(keyCode: 36, modifiers: [], label: "Return"))
+        seed.saveFullAcceptance(.key(SuggestionShortcutBindingSettings(keyCode: 49, modifiers: [], label: "Space")))
+        seed.saveGlobalToggleKey(SuggestionShortcutBindingSettings(keyCode: 47, modifiers: [], label: "."))
         seed.saveDebounceMilliseconds(15)
         seed.saveFocusPollIntervalMilliseconds(30)
         seed.saveResponseLanguages(["French"])
@@ -237,26 +232,22 @@ final class SuggestionSettingsModelTests: XCTestCase {
         model.setShowAcceptanceHint(false)
         model.setUserName("Ada")
         model.setExtendedContext("Glossary: cotabby means tea whisk")
-        model.setGhostTextOpacity(SuggestionSettingsModel.minimumGhostTextOpacity)
-        model.setGhostTextSizeMultiplier(SuggestionSettingsModel.maximumGhostTextSizeMultiplier)
+        model.setGhostTextOpacity(SuggestionSettingsStore.minimumGhostTextOpacity)
+        model.setGhostTextSizeMultiplier(SuggestionSettingsStore.maximumGhostTextSizeMultiplier)
         model.setCustomSuggestionTextColorHex("#a1b2c3")
         model.setPowerBasedModelSwitchingEnabled(true)
-        model.setBatteryEngine(.appleIntelligence)
-        model.setBatteryModelFilename("small.gguf")
-        model.setBatteryEndpointModelName("small-endpoint")
-        model.setPluggedInEngine(.appleIntelligence)
-        model.setPluggedInModelFilename("big.gguf")
-        model.setPluggedInEndpointModelName("big-endpoint")
+        model.setPowerProfileEngine(.appleIntelligence, for: .battery)
+        model.setPowerProfileModelFilename("small.gguf", for: .battery)
+        model.setPowerProfileEndpointModelName("small-endpoint", for: .battery)
+        model.setPowerProfileEngine(.appleIntelligence, for: .pluggedIn)
+        model.setPowerProfileModelFilename("big.gguf", for: .pluggedIn)
+        model.setPowerProfileEndpointModelName("big-endpoint", for: .pluggedIn)
 
         model.resetToDefaults()
 
         // A model freshly loaded on a clean suite IS the default state; compare field-for-field so a
         // dropped assignment in `resetToDefaults` (or a missed store key) fails here.
-        let pristineSuite = TestDefaults.uniqueSuiteName("cotabby.test.settingsModel.pristine.")
-        let pristineDefaults = UserDefaults(suiteName: pristineSuite)!
-        pristineDefaults.removePersistentDomain(forName: pristineSuite)
-        addTeardownBlock { pristineDefaults.removePersistentDomain(forName: pristineSuite) }
-        let pristine = SuggestionSettingsModel(configuration: .standard, userDefaults: pristineDefaults)
+        let pristine = SuggestionSettingsModel(configuration: .standard, userDefaults: IsolatedUserDefaults.make())
 
         XCTAssertEqual(model.isGloballyEnabled, pristine.isGloballyEnabled)
         XCTAssertEqual(model.selectedEngine, pristine.selectedEngine)
@@ -331,25 +322,25 @@ final class SuggestionSettingsModelTests: XCTestCase {
 
     func test_powerProfiles_mapEngineAndFilenameIntoProfileValues() {
         let model = makeModel()
-        model.setBatteryEngine(.appleIntelligence)
-        model.setPluggedInEngine(.llamaOpenSource)
-        model.setPluggedInModelFilename("qwen.gguf")
+        model.setPowerProfileEngine(.appleIntelligence, for: .battery)
+        model.setPowerProfileEngine(.llamaOpenSource, for: .pluggedIn)
+        model.setPowerProfileModelFilename("qwen.gguf", for: .pluggedIn)
 
-        XCTAssertEqual(model.batteryProfile, .appleIntelligence)
-        XCTAssertEqual(model.pluggedInProfile, .llama(filename: "qwen.gguf"))
+        XCTAssertEqual(model.powerProfile(for: .battery), .appleIntelligence)
+        XCTAssertEqual(model.powerProfile(for: .pluggedIn), .llama(filename: "qwen.gguf"))
     }
 
     func test_setPowerProfiles_applyEngineAndLlamaFilename() {
         let model = makeModel()
 
-        model.setBatteryProfile(.llama(filename: "tiny.gguf"))
+        model.setPowerProfile(.llama(filename: "tiny.gguf"), for: .battery)
         XCTAssertEqual(model.batteryEngine, .llamaOpenSource)
         XCTAssertEqual(model.batteryModelFilename, "tiny.gguf")
 
         // Switching to Apple Intelligence keeps the stored llama filename so flipping back does
         // not lose the previous model choice.
-        model.setPluggedInProfile(.llama(filename: "large.gguf"))
-        model.setPluggedInProfile(.appleIntelligence)
+        model.setPowerProfile(.llama(filename: "large.gguf"), for: .pluggedIn)
+        model.setPowerProfile(.appleIntelligence, for: .pluggedIn)
         XCTAssertEqual(model.pluggedInEngine, .appleIntelligence)
         XCTAssertEqual(model.pluggedInModelFilename, "large.gguf")
     }
@@ -362,8 +353,8 @@ final class SuggestionSettingsModelTests: XCTestCase {
             endpointCredentialStore: credentials
         )
 
-        model.setBatteryProfile(.openAICompatible(modelName: "gemma4:12b-mlx"))
-        XCTAssertEqual(model.batteryProfile, .openAICompatible(modelName: "gemma4:12b-mlx"))
+        model.setPowerProfile(.openAICompatible(modelName: "gemma4:12b-mlx"), for: .battery)
+        XCTAssertEqual(model.powerProfile(for: .battery), .openAICompatible(modelName: "gemma4:12b-mlx"))
         XCTAssertEqual(try model.openAICompatibleAPIKey(), "secret")
 
         try model.saveOpenAICompatibleAPIKey("replacement")
@@ -375,11 +366,47 @@ final class SuggestionSettingsModelTests: XCTestCase {
         XCTAssertEqual(model.endpointCredentialRevision, 2)
     }
 
+    func test_powerProfile_roundTripsPerSourceWithoutTouchingTheOther() {
+        let profiles: [PowerProfile] = [
+            .appleIntelligence,
+            .llama(filename: "tiny.gguf"),
+            .openAICompatible(modelName: "gemma4")
+        ]
+
+        for source in PowerSource.allCases {
+            let model = makeModel()
+            let other: PowerSource = source == .battery ? .pluggedIn : .battery
+            let untouched = model.powerProfile(for: other)
+
+            for profile in profiles {
+                model.setPowerProfile(profile, for: source)
+
+                XCTAssertEqual(model.powerProfile(for: source), profile)
+                XCTAssertEqual(makeModel().powerProfile(for: source), profile, "must persist")
+                XCTAssertEqual(model.powerProfile(for: other), untouched)
+            }
+            model.resetToDefaults()
+        }
+    }
+
+    func test_powerProfile_isUnconfiguredOnlyForOpenSourceWithNoModel() {
+        XCTAssertTrue(makeModel().powerProfile(for: .battery).isUnconfigured)
+        XCTAssertTrue(PowerProfile.llama(filename: "").isUnconfigured)
+        XCTAssertFalse(PowerProfile.llama(filename: "tiny.gguf").isUnconfigured)
+        XCTAssertFalse(PowerProfile.appleIntelligence.isUnconfigured)
+        XCTAssertFalse(PowerProfile.openAICompatible(modelName: "").isUnconfigured)
+    }
+
+    func test_powerSource_followsThePluggedInFlag() {
+        XCTAssertEqual(PowerSource(isPluggedIn: true), .pluggedIn)
+        XCTAssertEqual(PowerSource(isPluggedIn: false), .battery)
+    }
+
     func test_initializePowerProfiles_seedsOnlyPristineProfiles() {
         let model = makeModel()
 
         // Battery profile made non-pristine by an explicit engine choice; plugged-in stays pristine.
-        model.setBatteryEngine(.appleIntelligence)
+        model.setPowerProfileEngine(.appleIntelligence, for: .battery)
         model.initializePowerProfiles(currentEngine: .llamaOpenSource, currentModelFilename: "active.gguf")
 
         XCTAssertEqual(model.batteryEngine, .appleIntelligence, "an explicit choice must never be reseeded")
@@ -407,8 +434,8 @@ final class SuggestionSettingsModelTests: XCTestCase {
             currentEndpointModelName: "gemma4"
         )
 
-        XCTAssertEqual(model.batteryProfile, .openAICompatible(modelName: "gemma4"))
-        XCTAssertEqual(model.pluggedInProfile, .openAICompatible(modelName: "gemma4"))
+        XCTAssertEqual(model.powerProfile(for: .battery), .openAICompatible(modelName: "gemma4"))
+        XCTAssertEqual(model.powerProfile(for: .pluggedIn), .openAICompatible(modelName: "gemma4"))
         // The llama filename is only seeded for the Open Source engine.
         XCTAssertEqual(model.batteryModelFilename, "")
         XCTAssertEqual(model.pluggedInModelFilename, "")
@@ -460,6 +487,63 @@ final class SuggestionSettingsModelTests: XCTestCase {
         XCTAssertEqual(decisions, [false, false], "A repeated write of the same engine is not a change")
     }
 
+    /// `snapshot` and `snapshotPublisher` build the same value from two hand-written field lists.
+    /// Dirtying a field from every publisher group and comparing the two catches a setting that was
+    /// added to one list but not the other, or wired to the wrong slot in the publisher's tuples.
+    func test_snapshotPublisher_emitsTheSameSnapshotTheModelReports() {
+        let model = makeModel()
+        var latest: SuggestionSettingsSnapshot?
+        let subscription = model.snapshotPublisher.sink { latest = $0 }
+        defer { subscription.cancel() }
+
+        model.setGloballyEnabled(false)
+        model.pauseSuggestions(for: .indefinitely)
+        model.disableApplication(bundleIdentifier: "com.example.app", displayName: "Example")
+        model.selectEngine(.appleIntelligence)
+        model.selectWordCountPreset(.fourToSeven)
+        model.setUsingCustomWordCountRange(true)
+        model.setCustomWordCountRange(low: 3, high: 9)
+        model.setClipboardContextEnabled(true)
+        model.setSurfaceContextEnabled(false)
+        model.setFastModeEnabled(true)
+        model.setMirrorPreference(.alwaysMirror)
+        model.setSuppressCompletionsOnTypo(false)
+        model.setOfferTypoCorrections(false)
+        model.setAutomaticallyFixTypos(true)
+        model.setSpellingDictionary(.german, enabled: true)
+        model.setUserName("Ada")
+        model.setRules(["Be terse"])
+        model.setLanguages(["French"])
+        model.setExtendedContext("Glossary")
+        model.setMultiLineEnabled(true)
+        model.setSuggestWithinWords(false)
+        model.setShowFollowingWords(false)
+        model.setAutoAcceptTrailingPunctuation(false)
+        model.setAddSpaceAfterAccept(true)
+        model.setStreamSuggestionsWhileGenerating(true)
+        model.setPredictAheadWhileTyping(false)
+        model.setAcceptanceGranularity(.phrase)
+        model.setDoubleTapFullAcceptance()
+        model.setTabLeavesSingleLineFields(true)
+        model.setPerAppFullAcceptKey(
+            bundleIdentifier: "com.apple.Terminal",
+            displayName: "Terminal",
+            keyCode: 36,
+            modifiers: [],
+            label: "Return"
+        )
+        model.setSuggestInIntegratedTerminals(true)
+        model.setLowPowerModeAutoDisableEnabled(false)
+
+        XCTAssertEqual(latest, model.snapshot)
+        // Guards against the comparison passing only because nothing above reached the snapshot.
+        XCTAssertNotEqual(latest, makePristineModel().snapshot)
+    }
+
+    private func makePristineModel() -> SuggestionSettingsModel {
+        SuggestionSettingsModel(configuration: .standard, userDefaults: IsolatedUserDefaults.make())
+    }
+
     // MARK: - Endpoint configuration
 
     func test_openAICompatibleConfiguration_validatesTheStoredEndpointFields() throws {
@@ -480,6 +564,26 @@ final class SuggestionSettingsModelTests: XCTestCase {
         }
     }
 
+    func test_openAICompatibleConfigurationError_namesWhatBlocksTheEndpoint() {
+        let model = makeModel()
+        model.setOpenAICompatibleBaseURL("http://localhost:1234/v1")
+
+        // A valid URL with no model chosen still cannot serve a request.
+        XCTAssertEqual(
+            model.openAICompatibleConfigurationError,
+            OpenAICompatibleEndpointError.emptyModelName.localizedDescription
+        )
+
+        model.setOpenAICompatibleModelName("local-model")
+        XCTAssertNil(model.openAICompatibleConfigurationError)
+
+        model.setOpenAICompatibleBaseURL("ftp://example.com/v1")
+        XCTAssertEqual(
+            model.openAICompatibleConfigurationError,
+            OpenAICompatibleEndpointError.invalidBaseURL.localizedDescription
+        )
+    }
+
     // MARK: - Spelling dictionaries
 
     func test_setSpellingDictionary_togglesMembershipKeepsCatalogOrderAndPersists() {
@@ -495,6 +599,19 @@ final class SuggestionSettingsModelTests: XCTestCase {
         XCTAssertFalse(model.isSpellingDictionaryEnabled(.english))
         XCTAssertTrue(model.isSpellingDictionaryEnabled(.german))
         XCTAssertEqual(makeModel().enabledSpellingDictionaryCodes, ["de", "ru"])
+    }
+
+    /// Clipboard text only reaches a prompt after an explicit opt-in, so a fresh install must start
+    /// with it off both in the model and in the snapshot the request factory reads.
+    func test_freshModel_keepsClipboardContextAndFastModeOffAndMirrorAutomatic() {
+        let model = makeModel()
+
+        XCTAssertFalse(model.isClipboardContextEnabled)
+        XCTAssertFalse(model.snapshot.isClipboardContextEnabled)
+        XCTAssertFalse(model.isFastModeEnabled)
+        XCTAssertFalse(model.snapshot.isFastModeEnabled)
+        XCTAssertEqual(model.mirrorPreference, .auto)
+        XCTAssertEqual(model.snapshot.mirrorPreference, .auto)
     }
 
     // MARK: - Disabled application rules
@@ -513,17 +630,16 @@ final class SuggestionSettingsModelTests: XCTestCase {
         XCTAssertEqual(model.disabledAppRules.first?.displayName, "Example")
     }
 
-    func test_setApplicationDisabled_routesAddAndRemoveAndIgnoresInvalidBundles() {
+    func test_disableAndRemoveApplication_ignoreInvalidBundles() {
         let model = makeModel()
 
-        model.setApplicationDisabled(bundleIdentifier: nil, displayName: "Ghost", disabled: true)
-        model.setApplicationDisabled(bundleIdentifier: "   ", displayName: "Blank", disabled: true)
+        model.disableApplication(bundleIdentifier: "   ", displayName: "Blank")
         XCTAssertTrue(model.disabledAppRules.isEmpty)
 
-        model.setApplicationDisabled(bundleIdentifier: "com.example.one", displayName: "One", disabled: true)
+        model.disableApplication(bundleIdentifier: "com.example.one", displayName: "One")
         XCTAssertTrue(model.isApplicationDisabled(bundleIdentifier: "com.example.one"))
 
-        model.setApplicationDisabled(bundleIdentifier: "com.example.one", displayName: "One", disabled: false)
+        model.removeDisabledApplication(bundleIdentifier: "com.example.one")
         XCTAssertFalse(model.isApplicationDisabled(bundleIdentifier: "com.example.one"))
 
         // Removing a bundle that was never disabled must not dirty the rule list.
@@ -536,6 +652,27 @@ final class SuggestionSettingsModelTests: XCTestCase {
         let model = makeModel()
         XCTAssertFalse(model.isApplicationDisabled(bundleIdentifier: nil))
         XCTAssertFalse(model.isApplicationDisabled(bundleIdentifier: "com.example.unknown"))
+    }
+
+    func test_disabledAppRules_surviveModelRecreation() {
+        makeModel().disableApplication(bundleIdentifier: "com.apple.Safari", displayName: "Safari")
+
+        XCTAssertEqual(
+            makeModel().disabledAppRules,
+            [DisabledApplicationRule(bundleIdentifier: "com.apple.Safari", displayName: "Safari")]
+        )
+    }
+
+    func test_removeDisabledApplication_deletesOnlyMatchingBundleIdentifier() {
+        let model = makeModel()
+        model.disableApplication(bundleIdentifier: "com.apple.Safari", displayName: "Safari")
+        model.disableApplication(bundleIdentifier: "com.tinyspeck.slackmacgap", displayName: "Slack")
+
+        model.removeDisabledApplication(bundleIdentifier: "com.apple.Safari")
+
+        XCTAssertFalse(model.isApplicationDisabled(bundleIdentifier: "com.apple.Safari"))
+        XCTAssertTrue(model.isApplicationDisabled(bundleIdentifier: "com.tinyspeck.slackmacgap"))
+        XCTAssertEqual(model.disabledAppRules.map(\.bundleIdentifier), ["com.tinyspeck.slackmacgap"])
     }
 
     // MARK: - Acceptance hint label
@@ -563,6 +700,15 @@ final class SuggestionSettingsModelTests: XCTestCase {
         XCTAssertNil(model.acceptanceHintLabel)
         // The emoji picker instruction is independent of the ghost-text hint toggle.
         XCTAssertEqual(model.emojiPickerAcceptKeyLabel, model.acceptanceKeyLabel)
+    }
+
+    func test_acceptanceHint_defaultsToOnAndFollowsARebind() {
+        let model = makeModel()
+        XCTAssertTrue(model.showAcceptanceHint)
+        XCTAssertEqual(model.acceptanceHintLabel, SuggestionSettingsStore.defaultAcceptanceKeyLabel)
+
+        model.setAcceptanceKey(keyCode: 49, modifiers: [], label: "Space")
+        XCTAssertEqual(model.acceptanceHintLabel, "Space", "Hint should follow the rebound word-accept key")
     }
 
     func test_acceptanceLabels_resolvePerAppOverrides() {
@@ -594,9 +740,9 @@ final class SuggestionSettingsModelTests: XCTestCase {
         model.setPerAppAcceptKey(
             bundleIdentifier: "com.apple.notes",
             displayName: "Notes",
-            keyCode: SuggestionSettingsModel.disabledKeyCode,
+            keyCode: SuggestionSettingsStore.disabledKeyCode,
             modifiers: [],
-            label: SuggestionSettingsModel.disabledKeyLabel
+            label: SuggestionSettingsStore.disabledKeyLabel
         )
 
         XCTAssertEqual(
@@ -619,8 +765,8 @@ final class SuggestionSettingsModelTests: XCTestCase {
         model.setAcceptanceKey(keyCode: 36, modifiers: [.command], label: "⌘Return")
 
         XCTAssertEqual(model.acceptanceKeyCode, 36)
-        XCTAssertEqual(model.fullAcceptanceKeyCode, SuggestionSettingsModel.disabledKeyCode)
-        XCTAssertEqual(model.fullAcceptanceKeyLabel, SuggestionSettingsModel.disabledKeyLabel)
+        XCTAssertEqual(model.fullAcceptanceKeyCode, SuggestionSettingsStore.disabledKeyCode)
+        XCTAssertEqual(model.fullAcceptanceKeyLabel, SuggestionSettingsStore.disabledKeyLabel)
     }
 
     func test_setFullAcceptanceKey_stealingTheAcceptComboClearsAccept() {
@@ -630,7 +776,7 @@ final class SuggestionSettingsModelTests: XCTestCase {
         model.setFullAcceptanceKey(keyCode: 48, modifiers: [], label: "Tab")
 
         XCTAssertEqual(model.fullAcceptanceKeyCode, 48)
-        XCTAssertEqual(model.acceptanceKeyCode, SuggestionSettingsModel.disabledKeyCode)
+        XCTAssertEqual(model.acceptanceKeyCode, SuggestionSettingsStore.disabledKeyCode)
     }
 
     func test_setAcceptanceKey_sameKeyDifferentModifiersCoexists() {
@@ -645,19 +791,32 @@ final class SuggestionSettingsModelTests: XCTestCase {
         XCTAssertEqual(model.fullAcceptanceKeyModifiers, [.shift])
     }
 
+    func test_resetAcceptanceKey_restoresAndPersistsPlainTab() {
+        let model = makeModel()
+        XCTAssertTrue(model.isAcceptanceShortcutDefault)
+        model.setAcceptanceKey(keyCode: 48, modifiers: [.shift], label: "⇧Tab")
+        XCTAssertFalse(model.isAcceptanceShortcutDefault)
+
+        model.resetAcceptanceKey()
+
+        XCTAssertTrue(model.isAcceptanceShortcutDefault)
+        XCTAssertEqual(model.acceptanceKeyLabel, SuggestionSettingsStore.defaultAcceptanceKeyLabel)
+        XCTAssertTrue(makeModel().isAcceptanceShortcutDefault)
+    }
+
     func test_disabledKeyCode_normalizesModifiersToEmpty() {
         let model = makeModel()
         model.setAcceptanceKey(
-            keyCode: SuggestionSettingsModel.disabledKeyCode,
+            keyCode: SuggestionSettingsStore.disabledKeyCode,
             modifiers: [.command, .shift],
-            label: SuggestionSettingsModel.disabledKeyLabel
+            label: SuggestionSettingsStore.disabledKeyLabel
         )
         XCTAssertEqual(model.acceptanceKeyModifiers, [])
 
         model.setGlobalToggleKey(
-            keyCode: SuggestionSettingsModel.disabledKeyCode,
+            keyCode: SuggestionSettingsStore.disabledKeyCode,
             modifiers: [.option],
-            label: SuggestionSettingsModel.disabledKeyLabel
+            label: SuggestionSettingsStore.disabledKeyLabel
         )
         XCTAssertEqual(model.globalToggleKeyModifiers, [])
     }
@@ -672,8 +831,8 @@ final class SuggestionSettingsModelTests: XCTestCase {
         XCTAssertEqual(reloaded.globalToggleKeyLabel, "⌘⌥B")
 
         model.clearGlobalToggleKey()
-        XCTAssertEqual(model.globalToggleKeyCode, SuggestionSettingsModel.disabledKeyCode)
-        XCTAssertEqual(model.globalToggleKeyLabel, SuggestionSettingsModel.disabledKeyLabel)
+        XCTAssertEqual(model.globalToggleKeyCode, SuggestionSettingsStore.disabledKeyCode)
+        XCTAssertEqual(model.globalToggleKeyLabel, SuggestionSettingsStore.disabledKeyLabel)
     }
 
     func test_toggleGloballyEnabled_flipsAndPersists() {
@@ -721,15 +880,9 @@ final class SuggestionSettingsModelTests: XCTestCase {
         XCTAssertFalse(makeModel().isTemporarilyPaused)
     }
 
-    func test_shortcutActionDisplayNames_coverAllActions() {
-        XCTAssertEqual(ShortcutAction.acceptWord.displayName, "Accept Word")
-        XCTAssertEqual(ShortcutAction.acceptEntireSuggestion.displayName, "Accept Entire Suggestion")
-        XCTAssertEqual(ShortcutAction.toggleTabby.displayName, "Toggle Cotabby")
-    }
-
     // MARK: - Normalization funnels
 
-    func test_rules_addRemoveClearFunnelThroughNormalization() {
+    func test_rules_addRemoveResetFunnelThroughNormalization() {
         let model = makeModel()
 
         model.addRule("  Always answer briefly.  ")
@@ -740,11 +893,11 @@ final class SuggestionSettingsModelTests: XCTestCase {
         model.removeRule("Always answer briefly.")
         XCTAssertEqual(model.customRules, ["Prefer plain prose."])
 
-        model.clearRules()
+        model.resetRules()
         XCTAssertEqual(model.customRules, CustomRulesCatalog.defaultRules)
     }
 
-    func test_languages_addRemoveClearFunnelThroughNormalization() {
+    func test_languages_addRemoveResetFunnelThroughNormalization() {
         let model = makeModel()
 
         model.addLanguage("French")
@@ -755,7 +908,7 @@ final class SuggestionSettingsModelTests: XCTestCase {
         XCTAssertFalse(model.responseLanguages.contains("French"))
 
         model.addLanguage("Japanese")
-        model.clearLanguages()
+        model.resetLanguages()
         XCTAssertEqual(model.responseLanguages, LanguageCatalog.defaultLanguages)
     }
 
@@ -778,14 +931,14 @@ final class SuggestionSettingsModelTests: XCTestCase {
         let model = makeModel()
 
         model.setGhostTextOpacity(5.0)
-        XCTAssertEqual(model.ghostTextOpacity, SuggestionSettingsModel.maximumGhostTextOpacity)
+        XCTAssertEqual(model.ghostTextOpacity, SuggestionSettingsStore.maximumGhostTextOpacity)
         model.setGhostTextOpacity(-1)
-        XCTAssertEqual(model.ghostTextOpacity, SuggestionSettingsModel.minimumGhostTextOpacity)
+        XCTAssertEqual(model.ghostTextOpacity, SuggestionSettingsStore.minimumGhostTextOpacity)
 
         model.setGhostTextSizeMultiplier(100)
-        XCTAssertEqual(model.ghostTextSizeMultiplier, SuggestionSettingsModel.maximumGhostTextSizeMultiplier)
+        XCTAssertEqual(model.ghostTextSizeMultiplier, SuggestionSettingsStore.maximumGhostTextSizeMultiplier)
         model.setGhostTextSizeMultiplier(0)
-        XCTAssertEqual(model.ghostTextSizeMultiplier, SuggestionSettingsModel.minimumGhostTextSizeMultiplier)
+        XCTAssertEqual(model.ghostTextSizeMultiplier, SuggestionSettingsStore.minimumGhostTextSizeMultiplier)
     }
 
     func test_ghostTextAppearanceDefaultsAreFullyOpaqueAndUnscaled() {
@@ -798,44 +951,44 @@ final class SuggestionSettingsModelTests: XCTestCase {
         let model = makeModel()
 
         model.setFadeInDurationSeconds(10)
-        XCTAssertEqual(model.fadeInDurationSeconds, SuggestionSettingsModel.maximumFadeInDuration)
+        XCTAssertEqual(model.fadeInDurationSeconds, SuggestionSettingsStore.maximumFadeInDuration)
         model.setFadeInDurationSeconds(0)
-        XCTAssertEqual(model.fadeInDurationSeconds, SuggestionSettingsModel.minimumFadeInDuration)
+        XCTAssertEqual(model.fadeInDurationSeconds, SuggestionSettingsStore.minimumFadeInDuration)
     }
 
     func test_ghostFontSizeLimits_clampToTheirOwnRanges() {
         let model = makeModel()
 
         model.setGhostFontSizeFloor(1000)
-        XCTAssertEqual(model.ghostFontSizeFloor, SuggestionSettingsModel.maximumGhostFontSizeFloor)
+        XCTAssertEqual(model.ghostFontSizeFloor, SuggestionSettingsStore.maximumGhostFontSizeFloor)
         model.setGhostFontSizeFloor(0)
-        XCTAssertEqual(model.ghostFontSizeFloor, SuggestionSettingsModel.minimumGhostFontSizeFloor)
+        XCTAssertEqual(model.ghostFontSizeFloor, SuggestionSettingsStore.minimumGhostFontSizeFloor)
 
         model.setGhostFontSizeCeiling(1000)
-        XCTAssertEqual(model.ghostFontSizeCeiling, SuggestionSettingsModel.maximumGhostFontSizeCeiling)
+        XCTAssertEqual(model.ghostFontSizeCeiling, SuggestionSettingsStore.maximumGhostFontSizeCeiling)
         model.setGhostFontSizeCeiling(0)
-        XCTAssertEqual(model.ghostFontSizeCeiling, SuggestionSettingsModel.minimumGhostFontSizeCeiling)
+        XCTAssertEqual(model.ghostFontSizeCeiling, SuggestionSettingsStore.minimumGhostFontSizeCeiling)
     }
 
     func test_ghostFontSizeFloorPushesCeilingUpRatherThanInvertingTheRange() {
         let model = makeModel()
-        model.setGhostFontSizeCeiling(SuggestionSettingsModel.minimumGhostFontSizeCeiling)
+        model.setGhostFontSizeCeiling(SuggestionSettingsStore.minimumGhostFontSizeCeiling)
 
         // Raising the floor above the ceiling must not leave an empty range, where the ceiling would
         // silently win and the control the user just moved would appear to do nothing.
-        model.setGhostFontSizeFloor(SuggestionSettingsModel.maximumGhostFontSizeFloor)
+        model.setGhostFontSizeFloor(SuggestionSettingsStore.maximumGhostFontSizeFloor)
 
-        XCTAssertEqual(model.ghostFontSizeFloor, SuggestionSettingsModel.maximumGhostFontSizeFloor)
+        XCTAssertEqual(model.ghostFontSizeFloor, SuggestionSettingsStore.maximumGhostFontSizeFloor)
         XCTAssertGreaterThanOrEqual(model.ghostFontSizeCeiling, model.ghostFontSizeFloor)
     }
 
     func test_ghostFontSizeCeilingPullsFloorDownRatherThanInvertingTheRange() {
         let model = makeModel()
-        model.setGhostFontSizeFloor(SuggestionSettingsModel.maximumGhostFontSizeFloor)
+        model.setGhostFontSizeFloor(SuggestionSettingsStore.maximumGhostFontSizeFloor)
 
-        model.setGhostFontSizeCeiling(SuggestionSettingsModel.minimumGhostFontSizeCeiling)
+        model.setGhostFontSizeCeiling(SuggestionSettingsStore.minimumGhostFontSizeCeiling)
 
-        XCTAssertEqual(model.ghostFontSizeCeiling, SuggestionSettingsModel.minimumGhostFontSizeCeiling)
+        XCTAssertEqual(model.ghostFontSizeCeiling, SuggestionSettingsStore.minimumGhostFontSizeCeiling)
         XCTAssertLessThanOrEqual(model.ghostFontSizeFloor, model.ghostFontSizeCeiling)
     }
 
@@ -852,7 +1005,7 @@ final class SuggestionSettingsModelTests: XCTestCase {
         // Below `absoluteMinimumPointSize` the backstop wins anyway, so a lower slider minimum would
         // offer settings that silently do nothing.
         XCTAssertEqual(
-            SuggestionSettingsModel.minimumGhostFontSizeFloor,
+            SuggestionSettingsStore.minimumGhostFontSizeFloor,
             Double(GhostFontSizeLimits.absoluteMinimumPointSize)
         )
     }
@@ -1061,7 +1214,7 @@ final class SuggestionSettingsModelTests: XCTestCase {
     func test_invertedGhostFontBoundsOnDiskAreRepairedOnLoad() {
         // The two bounds are separate UserDefaults keys written one at a time, so a crash between
         // the writes can persist floor > ceiling. Loading that pair unrepaired would hand
-        // GhostFontSizeLimits an inverted range where the ceiling silently wins.
+        // GhostFontSizeLimits an inverted range, where the floor silently overrides the ceiling.
         defaults.set(40.0, forKey: "cotabbyGhostFontSizeFloor")
         defaults.set(16.0, forKey: "cotabbyGhostFontSizeCeiling")
 

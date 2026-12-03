@@ -59,7 +59,7 @@ final class LlamaSuggestionEvalTests: XCTestCase {
         }
 
         let report = LlamaEvalReport(
-            modelLabel: manager.diagnostics.modelFilePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "unknown-model",
+            modelLabel: manager.loadedModelFileURL?.lastPathComponent ?? "unknown-model",
             results: results
         )
         print("Sampler seed: \(LlamaEvalRuntime.seed)")
@@ -204,7 +204,7 @@ final class LlamaSuggestionEvalTests: XCTestCase {
         }
 
         let report = LlamaEvalReport(
-            modelLabel: (manager.diagnostics.modelFilePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "unknown-model") + " [recall]",
+            modelLabel: (manager.loadedModelFileURL?.lastPathComponent ?? "unknown-model") + " [recall]",
             results: results
         )
         print(report.rendered())
@@ -335,11 +335,11 @@ final class LlamaSuggestionEvalTests: XCTestCase {
 
             // Mirrors the coordinator's display-time seam guard.
             if let candidate = shownText {
-                let verdict = CompletionSeamGuard.verdict(
-                    precedingText: evalCase.precedingText, completion: candidate, spellingAssessment: assessment,
-                    corrections: { spellChecker.nativeCorrections(for: $0) }
+                let decision = CompletionSeamGuard.presentation(
+                    precedingText: evalCase.precedingText, completion: candidate, isFinal: true,
+                    spellingAssessment: assessment, corrections: { spellChecker.nativeCorrections(for: $0) }
                 )
-                if verdict != .allow {
+                if case let .suppress(verdict) = decision {
                     shownText = nil
                     suppressionStage = "seam-guard"
                     if case .seamMisspelling = verdict { failure = .seamMisspelling }

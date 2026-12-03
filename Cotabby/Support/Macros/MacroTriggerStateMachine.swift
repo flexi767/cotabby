@@ -6,10 +6,10 @@ import Foundation
 /// locale, and rate table. Given the same inputs it always produces the same transitions, so it is
 /// fully unit testable without Accessibility, CGEvent, or UI.
 ///
-/// Trigger model: a single `/` at a word boundary opens capture immediately. Unlike the earlier `::`
-/// sigil, `/` does not overlap the emoji picker's `:`, so there is no deferred hand-off and no
-/// shared-key race: one keystroke, one open. That directness is deliberate, it is what makes the
-/// preview reliably appear instead of intermittently losing the second colon to the emoji feature.
+/// Trigger model: a single `/` at a word boundary opens capture immediately. The sigil must not
+/// overlap the emoji picker's `:`: a shared first key would need a deferred hand-off between the two
+/// features, and the preview would intermittently lose that race. With disjoint sigils it is one
+/// keystroke, one open.
 nonisolated struct MacroTriggerStateMachine {
     private(set) var state: MacroTriggerState = .idle(previousCharacter: nil)
 
@@ -50,7 +50,7 @@ nonisolated struct MacroTriggerStateMachine {
             }
             state = .idle(previousCharacter: character)
             return .ignored
-        case .backspace, .commitKey, .escape, .navigate, .focusChanged, .dismissExternally:
+        case .backspace, .commitKey, .escape, .navigate, .dismissExternally:
             state = .idle(previousCharacter: nil)
             return .ignored
         }
@@ -94,7 +94,7 @@ nonisolated struct MacroTriggerStateMachine {
             state = .idle(previousCharacter: nil)
             return Output(actions: [.cancel], consumesKey: true)
 
-        case .navigate, .focusChanged, .dismissExternally:
+        case .navigate, .dismissExternally:
             state = .idle(previousCharacter: nil)
             return Output(actions: [.cancel], consumesKey: false)
         }
@@ -111,14 +111,14 @@ nonisolated struct MacroTriggerStateMachine {
 }
 
 /// The reduced keystroke vocabulary the macro trigger machine understands. The controller translates
-/// raw `CapturedInputEvent`s plus focus signals into these.
+/// raw `CapturedInputEvent`s into these. Focus changes are not an input: they arrive outside the
+/// keystroke stream, so the controller tears the capture down and resets the machine.
 enum MacroTriggerInput: Equatable {
     case character(Character)
     case backspace
     case commitKey
     case escape
     case navigate
-    case focusChanged
     case dismissExternally
 }
 

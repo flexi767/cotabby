@@ -38,13 +38,12 @@ nonisolated enum CotabbyDebugOptions {
     /// The swift-log floor applied to the always-on `OSLogHandler` and the debug-only file sinks.
     ///
     /// swift-log only skips evaluating a log call's `@autoclosure` message (and building its
-    /// metadata) when the handler's `logLevel` is strictly greater than the call's level. The
-    /// handlers previously hardcoded `.trace`, so *every* `.debug`/`.trace` call on the hot path
-    /// (one per keystroke: focus snapshots, routing, generation boundaries) still built its message
-    /// string and metadata dictionary even in release builds where nothing consumed it. That is
-    /// wasted CPU and energy, and it quietly inflates any on-device energy measurement. Defaulting
-    /// the floor to `.info` makes those hot-path calls genuinely free unless verbose logging is
-    /// explicitly requested.
+    /// metadata) when the handler's `logLevel` is strictly greater than the call's level. With a
+    /// `.trace` floor, *every* `.debug`/`.trace` call on the hot path (one per keystroke: focus
+    /// snapshots, routing, generation boundaries) would build its message string and metadata
+    /// dictionary even in release builds where nothing consumes it, wasting CPU and energy and
+    /// quietly inflating any on-device energy measurement. An `.info` default makes those calls
+    /// free unless verbose logging is explicitly requested.
     ///
     /// Precedence, highest first:
     /// 1. `COTABBY_LOG_LEVEL=<trace|debug|info|notice|warning|error|critical>` — explicit override,
@@ -121,13 +120,13 @@ nonisolated enum CotabbyLogger {
             "min_log_level": .string(CotabbyDebugOptions.minimumLogLevel.rawValue),
             "file_sinks": .stringConvertible(fileSinksInstalled)
         ]
-        // Only touch the file writers when sinks are actually installed: referencing `.shared` opens
+        // Only touch the file writers when sinks are actually installed: referencing a shared writer opens
         // the on-disk handle, which must never happen in the default (no-sink) configuration.
         if fileSinksInstalled {
-            if let path = FileLogWriter.shared.fileURL?.path {
+            if let path = JSONLFileWriter.events.fileURL?.path {
                 metadata["event_log"] = .string(path)
             }
-            if let path = LLMIOFileWriter.shared.fileURL?.path {
+            if let path = JSONLFileWriter.llmIO.fileURL?.path {
                 metadata["llm_io_log"] = .string(path)
             }
         }
@@ -144,6 +143,13 @@ nonisolated enum CotabbyLogger {
     /// Full prompts and completions, one structured JSON record per generation. Writes to
     /// `~/Library/Logs/Cotabby/llm-io.jsonl` only when `-cotabby-debug` is set.
     static let llmIO = Logger(label: llmIOLabel)
+
+    /// `com.cotabby.runtime` → `runtime`. Console.app and the JSONL `category` field both use this,
+    /// so one filter finds the same component in either place.
+    static func category(forLabel label: String) -> String {
+        let parts = label.split(separator: ".", maxSplits: 2)
+        return parts.count > 2 ? String(parts[2]) : label
+    }
 }
 
 /// Bridges swift-log into Apple's Unified Logging so every log line appears in Console.app
@@ -155,7 +161,7 @@ struct OSLogHandler: LogHandler {
     private let osLogger: os.Logger
 
     /// Apple's convention: `subsystem` is the app-wide identifier (constant for all loggers),
-    /// `category` is the per-component label. This way Console.app can filter all Tabby output
+    /// `category` is the per-component label. This way Console.app can filter all Cotabby output
     /// with one subsystem while still distinguishing components by category.
     private static let subsystem = "com.cotabby.app"
 
@@ -164,9 +170,7 @@ struct OSLogHandler: LogHandler {
     /// is what lets swift-log skip per-keystroke `.debug`/`.trace` calls before they allocate.
     init(label: String, logLevel: Logging.Logger.Level = CotabbyDebugOptions.minimumLogLevel) {
         self.logLevel = logLevel
-        let parts = label.split(separator: ".", maxSplits: 2)
-        let category = parts.count > 2 ? String(parts[2]) : label
-        osLogger = os.Logger(subsystem: Self.subsystem, category: category)
+        osLogger = os.Logger(subsystem: Self.subsystem, category: CotabbyLogger.category(forLabel: label))
     }
 
     subscript(metadataKey key: String) -> Logging.Logger.Metadata.Value? {

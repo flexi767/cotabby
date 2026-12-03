@@ -242,6 +242,53 @@ final class AXHelperTests: XCTestCase {
         }
     }
 
+    // MARK: - Host range validation (pure)
+
+    /// Hosts are other processes, so a reply can carry any `CFRange`. Ranges that downstream
+    /// arithmetic would trap on (negative, or an end past `Int.max`) must arrive as "no range".
+    func test_cfRange_rejectsNegativeAndOverflowingHostRanges() throws {
+        func hostValue(_ location: Int, _ length: Int) throws -> AXValue {
+            var range = CFRange(location: location, length: length)
+            return try XCTUnwrap(AXValueCreate(.cfRange, &range))
+        }
+
+        XCTAssertEqual(try AXHelper.cfRange(from: hostValue(3, 4)), NSRange(location: 3, length: 4))
+        XCTAssertEqual(try AXHelper.cfRange(from: hostValue(0, 0)), NSRange(location: 0, length: 0))
+        // Some hosts report "no selection" as a zero-length range at NSNotFound; that shape is
+        // harmless (callers clamp it) and keeps passing as before.
+        XCTAssertEqual(
+            try AXHelper.cfRange(from: hostValue(NSNotFound, 0)),
+            NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertEqual(
+            try AXHelper.cfRange(from: hostValue(Int.max - 5, 5)),
+            NSRange(location: Int.max - 5, length: 5)
+        )
+
+        XCTAssertNil(try AXHelper.cfRange(from: hostValue(5, -1)))
+        XCTAssertNil(try AXHelper.cfRange(from: hostValue(0, Int.min)))
+        XCTAssertNil(try AXHelper.cfRange(from: hostValue(-1, 0)))
+        XCTAssertNil(try AXHelper.cfRange(from: hostValue(Int.min, 3)))
+        XCTAssertNil(try AXHelper.cfRange(from: hostValue(Int.max, 1)))
+        XCTAssertNil(try AXHelper.cfRange(from: hostValue(1, Int.max)))
+    }
+
+    func test_cfRange_rejectsNonRangeValues() {
+        var point = CGPoint(x: 1, y: 2)
+        XCTAssertNil(AXHelper.cfRange(from: AXValueCreate(.cgPoint, &point)))
+        XCTAssertNil(AXHelper.cfRange(from: "AXSelectedTextRange" as CFString))
+        XCTAssertNil(AXHelper.cfRange(from: nil))
+    }
+
+    func test_validatedTextRange_isTheSameRuleWithoutTheCFContainer() {
+        XCTAssertEqual(
+            AXHelper.validatedTextRange(CFRange(location: 2, length: 0)),
+            NSRange(location: 2, length: 0)
+        )
+        XCTAssertNil(AXHelper.validatedTextRange(CFRange(location: 2, length: -2)))
+        XCTAssertNil(AXHelper.validatedTextRange(CFRange(location: Int.max / 2 + 1, length: Int.max / 2 + 1)))
+    }
+
     // MARK: - Invalid-pid guards (no AX needed)
 
     func test_invalidPIDGuards_failFastWithoutTouchingAX() {
@@ -338,12 +385,42 @@ final class AXHelperTests: XCTestCase {
         XCTAssertFalse(AXHelper.rectHasFiniteComponents(CGRect(x: 1, y: 2, width: 3, height: CGFloat.nan)))
     }
 
+    /// A NaN or infinite AX rect must collapse to `.zero`, never propagate toward
+    /// `NSWindow.setFrame` (a crash). Runs without a display, unlike the conversion tests below.
     func test_cocoaRect_zeroAndNonFiniteRectsNeverReachGeometryMath() {
+        let nan = CGRect(x: CGFloat.nan, y: 10, width: 20, height: 14)
         XCTAssertEqual(AXHelper.cocoaRect(fromAccessibilityRect: .zero), .zero)
-        XCTAssertEqual(
-            AXHelper.cocoaRect(fromAccessibilityRect: CGRect(x: CGFloat.nan, y: 0, width: 10, height: 10)),
-            .zero
-        )
+        XCTAssertEqual(AXHelper.cocoaRect(fromAccessibilityRect: nan), .zero)
+        XCTAssertEqual(AXHelper.validatedCocoaTextRect(fromAccessibilityRect: nan, anchorFrame: nil), .zero)
+    }
+
+    /// The accept window is the anchor grown by an 80pt halo, tested directly rather than through a
+    /// live element that would have to return a controllable rect.
+    func test_isRectNearAnchor_acceptsMidpointsInsideTheHalo() {
+        let anchor = CGRect(x: 100, y: 100, width: 200, height: 24)
+        // Midpoint (160, 112) is inside the anchor itself.
+        XCTAssertTrue(AXHelper.isRect(CGRect(x: 150, y: 105, width: 20, height: 14), nearAnchor: anchor))
+        // Just outside the anchor but within the halo (midpoint x = 360, anchor maxX = 300).
+        XCTAssertTrue(AXHelper.isRect(CGRect(x: 355, y: 105, width: 10, height: 14), nearAnchor: anchor))
+        // A foreign element's rect far away.
+        XCTAssertFalse(AXHelper.isRect(CGRect(x: 900, y: 900, width: 20, height: 14), nearAnchor: anchor))
+    }
+
+    /// The halo applies vertically too: a caret one line off a single-line field is plausible, a
+    /// rect well past 80pt below it belongs to some other element.
+    func test_isRectNearAnchor_haloAppliesVertically() {
+        let anchor = CGRect(x: 100, y: 100, width: 200, height: 24)
+        // Midpoint y = 47, 53pt below the anchor's minY but inside the halo.
+        XCTAssertTrue(AXHelper.isRect(CGRect(x: 150, y: 40, width: 2, height: 14), nearAnchor: anchor))
+        // Midpoint y = 237, 113pt past the anchor's maxY of 124.
+        XCTAssertFalse(AXHelper.isRect(CGRect(x: 150, y: 230, width: 2, height: 14), nearAnchor: anchor))
+    }
+
+    /// With no anchor there is nothing to validate against, so every rect is accepted.
+    func test_isRectNearAnchor_acceptsWhenTheAnchorIsMissingOrEmpty() {
+        let rect = CGRect(x: 900, y: 900, width: 20, height: 14)
+        XCTAssertTrue(AXHelper.isRect(rect, nearAnchor: nil))
+        XCTAssertTrue(AXHelper.isRect(rect, nearAnchor: .zero))
     }
 
     func test_cocoaRect_preservesSizeAndFlipsWithinThePrimaryDisplay() throws {
@@ -397,12 +474,28 @@ final class AXHelperTests: XCTestCase {
         )
     }
 
-    // MARK: - System-wide element
+    // MARK: - List bullet prefix (pure)
 
-    func test_systemWideElement_isCreatedWithTheShortMessagingTimeout() {
-        // The timeout itself is not readable back, but creation must succeed and be callable.
-        let element = AXHelper.systemWideElement()
-        XCTAssertEqual(CFGetTypeID(element), AXUIElementGetTypeID())
+    /// The caret line's first glyph is measured past a rendered list marker, so the marker's own box
+    /// never becomes where the line's text starts. Only a known marker followed by spacing and then
+    /// text counts, and only within a few characters of the line start.
+    func test_textOffsetPastBullet_skipsAMarkerAndItsSpacingOnlyWhenTextFollows() {
+        let cases: [(line: String, offset: Int?, reason: String)] = [
+            ("• item", 2, "bullet and one space"),
+            ("◦\titem", 2, "a tab is spacing too"),
+            ("▪   item", 4, "the whole spacing run is skipped"),
+            ("•" + String(repeating: " ", count: 7) + "item", 8, "the longest skip allowed"),
+            ("•" + String(repeating: " ", count: 8) + "item", nil, "too far from the line start to be a marker"),
+            ("•item", nil, "a marker glued to text is not a list marker"),
+            ("• ", nil, "no text after the marker to measure"),
+            ("•", nil, "a lone marker"),
+            ("- item", nil, "a typed hyphen is text, not a rendered marker"),
+            ("a • b", nil, "a bullet mid-line"),
+            ("", nil, "an empty line")
+        ]
+        for testCase in cases {
+            XCTAssertEqual(AXHelper.textOffsetPastBullet(testCase.line), testCase.offset, testCase.reason)
+        }
     }
 
     // MARK: - AXFont dictionary face selection

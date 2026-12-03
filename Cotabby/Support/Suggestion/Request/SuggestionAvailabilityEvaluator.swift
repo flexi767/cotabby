@@ -15,7 +15,7 @@ enum SuggestionAvailabilityEvaluator {
         disabledAppBundleIdentifiers: Set<String> = [],
         disabledDomains: Set<String> = [],
         suggestInIntegratedTerminals: Bool = false,
-        inputMonitoringGranted: Bool,
+        accessibilityGranted: Bool,
         focusSnapshot: FocusSnapshot,
         checkCapability: Bool = true
     ) -> String? {
@@ -40,8 +40,8 @@ enum SuggestionAvailabilityEvaluator {
             return reason
         }
 
-        guard inputMonitoringGranted else {
-            return "Input Monitoring permission is required before Cotabby can react to typing."
+        guard accessibilityGranted else {
+            return "Accessibility permission is required before Cotabby can react to typing."
         }
 
         guard checkCapability else {
@@ -54,30 +54,6 @@ enum SuggestionAvailabilityEvaluator {
         case let .blocked(reason), let .unsupported(reason):
             return reason
         }
-    }
-
-    static func shouldSchedulePrediction(
-        globallyEnabled: Bool = true,
-        temporarilyPaused: Bool = false,
-        isLowPowerModeActive: Bool = false,
-        isLowPowerModeAutoDisableEnabled: Bool = false,
-        disabledAppBundleIdentifiers: Set<String> = [],
-        disabledDomains: Set<String> = [],
-        suggestInIntegratedTerminals: Bool = false,
-        inputMonitoringGranted: Bool,
-        focusSnapshot: FocusSnapshot
-    ) -> Bool {
-        disabledReason(
-            globallyEnabled: globallyEnabled,
-            temporarilyPaused: temporarilyPaused,
-            isLowPowerModeActive: isLowPowerModeActive,
-            isLowPowerModeAutoDisableEnabled: isLowPowerModeAutoDisableEnabled,
-            disabledAppBundleIdentifiers: disabledAppBundleIdentifiers,
-            disabledDomains: disabledDomains,
-            suggestInIntegratedTerminals: suggestInIntegratedTerminals,
-            inputMonitoringGranted: inputMonitoringGranted,
-            focusSnapshot: focusSnapshot
-        ) == nil
     }
 
     /// Whether the environment allows visual context capture to start.
@@ -100,7 +76,7 @@ enum SuggestionAvailabilityEvaluator {
         disabledAppBundleIdentifiers: Set<String> = [],
         disabledDomains: Set<String> = [],
         suggestInIntegratedTerminals: Bool = false,
-        inputMonitoringGranted: Bool,
+        accessibilityGranted: Bool,
         screenRecordingGranted: Bool,
         focusSnapshot: FocusSnapshot,
         isFastModeEnabled: Bool = false
@@ -121,10 +97,58 @@ enum SuggestionAvailabilityEvaluator {
             disabledAppBundleIdentifiers: disabledAppBundleIdentifiers,
             disabledDomains: disabledDomains,
             suggestInIntegratedTerminals: suggestInIntegratedTerminals,
-            inputMonitoringGranted: inputMonitoringGranted,
+            accessibilityGranted: accessibilityGranted,
             focusSnapshot: focusSnapshot,
             checkCapability: false
         ) == nil
+    }
+
+    /// Whether a prediction teardown should leave the focused field's visual-context session alive.
+    ///
+    /// Predictions stop for transient states of a field the user is still in: ⌘A in a chat composer
+    /// publishes "Text is currently selected." until the next keystroke replaces the selection. The
+    /// screen context belongs to the field, not to one prediction cycle, so tearing it down there
+    /// cost a fresh screenshot and OCR on that keystroke and changed the prompt head. It survives
+    /// only when `disabledReason` is the field's own capability state and capture would still be
+    /// allowed for it; a missing or secure field and every environment reason (off, paused,
+    /// disabled app or site, permissions, fast mode) end it.
+    static func shouldKeepVisualContextWhileDisabled(
+        disabledReason: String,
+        globallyEnabled: Bool = true,
+        temporarilyPaused: Bool = false,
+        isLowPowerModeActive: Bool = false,
+        isLowPowerModeAutoDisableEnabled: Bool = false,
+        disabledAppBundleIdentifiers: Set<String> = [],
+        disabledDomains: Set<String> = [],
+        suggestInIntegratedTerminals: Bool = false,
+        accessibilityGranted: Bool,
+        screenRecordingGranted: Bool,
+        focusSnapshot: FocusSnapshot,
+        isFastModeEnabled: Bool = false
+    ) -> Bool {
+        switch focusSnapshot.capability {
+        case .supported:
+            return false
+        case let .blocked(reason), let .unsupported(reason):
+            guard reason == disabledReason else { return false }
+        }
+        guard let context = focusSnapshot.context, !context.isSecure else {
+            return false
+        }
+
+        return shouldCaptureVisualContext(
+            globallyEnabled: globallyEnabled,
+            temporarilyPaused: temporarilyPaused,
+            isLowPowerModeActive: isLowPowerModeActive,
+            isLowPowerModeAutoDisableEnabled: isLowPowerModeAutoDisableEnabled,
+            disabledAppBundleIdentifiers: disabledAppBundleIdentifiers,
+            disabledDomains: disabledDomains,
+            suggestInIntegratedTerminals: suggestInIntegratedTerminals,
+            accessibilityGranted: accessibilityGranted,
+            screenRecordingGranted: screenRecordingGranted,
+            focusSnapshot: focusSnapshot,
+            isFastModeEnabled: isFastModeEnabled
+        )
     }
 
     static func shouldSchedulePredictionWhenVisualContextBecomesReady(
@@ -141,6 +165,34 @@ enum SuggestionAvailabilityEvaluator {
         return SuggestionRequestFactory.shouldGenerateSuggestion(
             for: context.precedingText, trailingText: context.trailingText
         )
+    }
+
+    /// How long after an accept a changed screen-context excerpt may not retire the suggestion. 500 ms
+    /// covers the gap between Tab presses in a normal accept burst (measured 150-370 ms in a Gmail
+    /// repro) without keeping a stale tail much past it. A fixed policy rather than a setting: it is a
+    /// timing detail of the accept pipeline, not a preference users can reason about.
+    static let postAcceptHoldMilliseconds = 500
+
+    /// How many milliseconds a changed screen-context excerpt must wait before it may retire the
+    /// suggestion, because the user accepted within the last `holdMilliseconds`. 0 means act now.
+    ///
+    /// A changed excerpt normally retires the visible tail and regenerates: on a host that exposes
+    /// identical field identity for two conversations, it is the only navigation signal. But
+    /// accepting words changes the screen too, so the ~3s OCR refresh read a Tab burst as navigation
+    /// and replaced the suggestion between presses (and the next Tab, finding no ghost or armed
+    /// post-exhaustion window, reached the host). The caller defers the retirement by the returned
+    /// amount instead of dropping it, so a real navigation is still acted on once accepting stops.
+    ///
+    /// Both instants are `ProcessInfo.systemUptime` seconds: a wall-clock step backwards would
+    /// otherwise make the elapsed time negative and hold the navigation signal for that long.
+    static func postAcceptanceHoldRemainingMilliseconds(
+        lastAcceptanceUptime: TimeInterval?,
+        nowUptime: TimeInterval,
+        holdMilliseconds: Int
+    ) -> Int {
+        guard let lastAcceptanceUptime, holdMilliseconds > 0 else { return 0 }
+        let elapsedMilliseconds = Int(((nowUptime - lastAcceptanceUptime) * 1_000).rounded(.down))
+        return max(0, holdMilliseconds - max(0, elapsedMilliseconds))
     }
 
     /// Returns the first app, domain, or terminal rule that disables the focused field.

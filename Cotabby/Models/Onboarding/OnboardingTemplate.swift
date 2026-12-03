@@ -13,16 +13,14 @@ import Foundation
 
 /// One of the onboarding starting points. Quick, Everyday, and Powerful are the curated tiers shown
 /// as selectable cards (`curatedTiers`). Custom is the neutral "set it up yourself" option that
-/// applies lean defaults; it is no longer its own card. The template step's "Set up later" button
+/// applies lean defaults and has no card of its own. The template step's "Set up later" button
 /// applies it under the hood so a user who does not want a curated tier can still move forward and
 /// configure the rest in Settings.
-enum OnboardingTemplate: String, CaseIterable, Identifiable, Equatable, Sendable {
+enum OnboardingTemplate: String, CaseIterable, Equatable, Sendable {
     case quick
     case everyday
     case powerful
     case custom
-
-    var id: String { rawValue }
 
     /// The curated tiers shown as selectable cards in onboarding, in display order. Excludes
     /// `.custom`, which is applied implicitly by the "Set up later" button rather than picked from a
@@ -57,8 +55,8 @@ enum OnboardingTemplate: String, CaseIterable, Identifiable, Equatable, Sendable
     }
 
     /// Longer supporting copy describing the trade-off the user is opting into. Kept engine-neutral
-    /// because the engine (and any download size) is now chosen separately above the tier and shown
-    /// in the per-tier footer; the tier itself only tunes speed/length.
+    /// because the engine (and any download size) is chosen separately above the tier and shown in
+    /// the per-tier footer; the tier itself only tunes speed/length.
     var detail: String {
         switch self {
         case .quick:
@@ -86,16 +84,19 @@ enum OnboardingTemplate: String, CaseIterable, Identifiable, Equatable, Sendable
         }
     }
 
+    /// Short suggestions are both faster (fewer generated tokens) and more often exactly right, and
+    /// accepting one extends it with a continuation, so every tier but Powerful starts short.
+    /// Powerful keeps the long preset for users who explicitly choose longer suggestions.
     var wordCountPreset: SuggestionWordCountPreset {
         switch self {
         case .quick:
-            return .fourToSeven
+            return .twoToFour
         case .everyday:
-            return .sevenToTwelve
+            return .fourToSeven
         case .powerful:
             return .twelveToTwenty
         case .custom:
-            return .sevenToTwelve
+            return .fourToSeven
         }
     }
 
@@ -139,7 +140,6 @@ enum OnboardingTemplate: String, CaseIterable, Identifiable, Equatable, Sendable
 /// The concrete configuration a template resolves to once runtime facts are known.
 /// `modelToDownload` is `nil` when the plan uses Apple Intelligence, since nothing is downloaded.
 struct ResolvedTemplatePlan: Equatable, Sendable {
-    let template: OnboardingTemplate
     let engine: SuggestionEngineKind
     let modelToDownload: DownloadableRuntimeModel?
     let wordCountPreset: SuggestionWordCountPreset
@@ -152,7 +152,6 @@ struct ResolvedTemplatePlan: Equatable, Sendable {
 /// `isDisabled` means the machine cannot reasonably run the template's model at all; `warning` is a
 /// softer "this will work but may be slow" note shown without blocking selection.
 struct OnboardingTemplateAvailability: Equatable, Sendable {
-    let template: OnboardingTemplate
     let isRecommended: Bool
     let isDisabled: Bool
     let warning: String?

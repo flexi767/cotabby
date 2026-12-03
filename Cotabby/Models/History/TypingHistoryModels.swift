@@ -26,7 +26,8 @@ nonisolated struct TypingHistoryRecord: Codable, Equatable, Sendable, Identifiab
 
     let id: UUID
     let bundleIdentifier: String
-    /// Registrable web domain for browser fields ("claude.ai"), nil for native apps.
+    /// The site a browser field was on, as its host without `www.` ("claude.ai"; subdomains are
+    /// kept, see `SurfaceContextComposer.siteHost`). Nil for native apps.
     let domain: String?
     let createdAt: Date
     var updatedAt: Date
@@ -42,6 +43,15 @@ nonisolated struct TypingHistoryRecord: Codable, Equatable, Sendable, Identifiab
     var typedText: String {
         guard let typedLength, typedLength < text.count else { return text }
         return String(text.prefix(typedLength))
+    }
+
+    /// Texts shorter than this are fragments ("ok", "?", a search term) with nothing to learn.
+    static let minimumCharacters = 20
+
+    /// One threshold for live recording and import, so an imported fragment is never kept that
+    /// the recorder itself would have dropped.
+    static func isWorthKeeping(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).count >= minimumCharacters
     }
 }
 

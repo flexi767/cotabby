@@ -9,7 +9,6 @@ final class DisplayCoordinateConverterTests: XCTestCase {
 
     /// Builds a display whose CoreGraphics bounds are given directly and whose AppKit frame is
     /// supplied separately (they differ only in Y for displays not aligned with the primary).
-    /// `visibleFrame` is irrelevant to conversion, so it simply mirrors the AppKit frame.
     private func display(
         appKit: CGRect,
         coreGraphics: CGRect? = nil,
@@ -17,7 +16,6 @@ final class DisplayCoordinateConverterTests: XCTestCase {
     ) -> DisplayGeometry {
         DisplayGeometry(
             appKitFrame: appKit,
-            visibleFrame: appKit,
             coreGraphicsBounds: coreGraphics ?? appKit,
             backingScaleFactor: scale
         )
@@ -151,32 +149,37 @@ final class DisplayCoordinateConverterTests: XCTestCase {
         XCTAssertEqual(rects, [CGRect(x: 50, y: 830, width: 40, height: 20)])
     }
 
-    // MARK: - flippedGlobalRect(_:primaryDisplayHeight:)
+    // MARK: - AppKit <-> CoreGraphics global flip
 
-    /// Measured 2026-11-30: a 1117pt built-in display with a Sidecar iPad arranged to its left and
-    /// 34pt higher. The union of the two reaches 1189pt, and flipping about it put a caret capture
-    /// of T3 Code's composer 72pt low. Flipping about the primary display agrees with the
-    /// per-display conversion Accessibility geometry uses, on both displays.
-    func test_flippedGlobalRect_flipsAboutThePrimaryDisplayNotTheUnion() {
-        let builtIn = display(appKit: CGRect(x: 0, y: 0, width: 1728, height: 1117), scale: 2)
-        let sidecar = display(
-            appKit: CGRect(x: -1539, y: 34, width: 1539, height: 1155),
-            coreGraphics: CGRect(x: -1539, y: -72, width: 1539, height: 1155),
-            scale: 2
+    /// The desk arrangement that broke pixel captures: a 2560x1440 primary with a portrait monitor
+    /// to its left whose top sits 52pt above the primary's. A composer line near the bottom of the
+    /// primary must map to the same rows CoreGraphics uses, not 52pt lower.
+    func test_globalFlip_usesThePrimaryDisplayHeightWhenAnotherDisplayReachesAboveIt() {
+        let composerLine = CGRect(x: 773, y: 83, width: 164, height: 38)
+
+        let flipped = DisplayCoordinateConverter.flippedBetweenAppKitAndCoreGraphics(composerLine, primaryDisplayHeight: 1440)
+
+        XCTAssertEqual(flipped, CGRect(x: 773, y: 1319, width: 164, height: 38))
+    }
+
+    func test_globalFlip_mapsARectOnADisplayAboveThePrimaryToNegativeRows() {
+        // AppKit y 1450...1480 lies above a 1440pt primary; CoreGraphics counts those rows upward
+        // from the primary's top as negative y.
+        let flipped = DisplayCoordinateConverter.flippedBetweenAppKitAndCoreGraphics(
+            CGRect(x: -500, y: 1450, width: 100, height: 30), primaryDisplayHeight: 1440
         )
-        let composerLine = CGRect(x: 685, y: 158, width: 300, height: 16)
-        let captured = DisplayCoordinateConverter.flippedGlobalRect(composerLine, primaryDisplayHeight: 1117)
-        XCTAssertEqual(captured, CGRect(x: 685, y: 943, width: 300, height: 16))
-        XCTAssertEqual(
-            DisplayCoordinateConverter.appKitRect(fromCoreGraphicsRect: captured, displays: [builtIn, sidecar]),
-            composerLine
+
+        XCTAssertEqual(flipped, CGRect(x: -500, y: -40, width: 100, height: 30))
+    }
+
+    func test_globalFlip_isItsOwnInverse() {
+        let rect = CGRect(x: 12.5, y: -300, width: 80, height: 22)
+
+        let roundTrip = DisplayCoordinateConverter.flippedBetweenAppKitAndCoreGraphics(
+            DisplayCoordinateConverter.flippedBetweenAppKitAndCoreGraphics(rect, primaryDisplayHeight: 1329),
+            primaryDisplayHeight: 1329
         )
-        let onSidecar = CGRect(x: -800, y: 1100, width: 200, height: 20)
-        let sidecarCaptured = DisplayCoordinateConverter.flippedGlobalRect(onSidecar, primaryDisplayHeight: 1117)
-        XCTAssertEqual(
-            DisplayCoordinateConverter.appKitRect(fromCoreGraphicsRect: sidecarCaptured, displays: [builtIn, sidecar]),
-            onSidecar
-        )
-        XCTAssertEqual(DisplayCoordinateConverter.flippedGlobalRect(captured, primaryDisplayHeight: 1117), composerLine)
+
+        XCTAssertEqual(roundTrip, rect)
     }
 }

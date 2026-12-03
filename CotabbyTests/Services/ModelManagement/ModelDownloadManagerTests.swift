@@ -6,18 +6,10 @@ import XCTest
 /// temporary directory; tests that need no transfer never start one.
 @MainActor
 final class ModelDownloadManagerTests: XCTestCase {
-    /// Xcode 26.3's app-hosted test runner can crash in the back-deploy executor shim when a
-    /// production `@MainActor` instance deinitializes, so retain fixtures for the process lifetime.
-    private static var retainedManagers: [ModelDownloadManager] = []
     private var tempDir: URL!
 
     override func setUpWithError() throws {
-        tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-    }
-
-    override func tearDownWithError() throws {
-        try? FileManager.default.removeItem(at: tempDir)
+        tempDir = try makeTemporaryDirectory()
     }
 
     func test_modelsDirectoryPath_pointsToProvidedRuntimeDirectory() {
@@ -73,8 +65,6 @@ final class ModelDownloadManagerTests: XCTestCase {
         }
         XCTAssertTrue(message.contains("Cancel that transfer"))
         XCTAssertNotEqual(first.id, second.id)
-        XCTAssertTrue(manager.modelStates.keys.contains(first.id))
-        XCTAssertTrue(manager.modelStates.keys.contains(second.id))
 
         manager.cancel(first)
         try await waitForTransferToSettle(first, in: manager)
@@ -104,6 +94,54 @@ final class ModelDownloadManagerTests: XCTestCase {
 
         manager.cancel(model)
         XCTAssertEqual(manager.state(for: model), .idle)
+    }
+
+    /// A cancel deletes the partial data, so a pause pressed afterwards (both buttons stay visible
+    /// until the transfer settles) must not turn the row back into a resumable one.
+    func test_pauseAfterCancelStillCancelsTheTransfer() async throws {
+        let manager = makeManager()
+        let model = try makeModel(source: "https://example.com/cancel-then-pause/shared.gguf")
+
+        manager.download(model)
+        manager.cancel(model)
+        manager.pause(model)
+        try await waitForTransferToSettle(model, in: manager)
+
+        XCTAssertEqual(manager.state(for: model), .idle)
+    }
+
+    func test_cancelAfterPauseDuringSetupCancelsTheTransfer() async throws {
+        let manager = makeManager()
+        let model = try makeModel(source: "https://example.com/pause-then-cancel/shared.gguf")
+
+        manager.download(model)
+        manager.pause(model)
+        manager.cancel(model)
+        try await waitForTransferToSettle(model, in: manager)
+
+        XCTAssertEqual(manager.state(for: model), .idle)
+    }
+
+    /// A paused source keeps its claim on the flat destination filename until it is cancelled.
+    func test_pausedSourceBlocksAnotherSourceUntilCancelled() async throws {
+        let manager = makeManager()
+        let first = try makeModel(source: "https://example.com/first/shared.gguf")
+        let second = try makeModel(source: "https://example.com/second/shared.gguf")
+
+        manager.download(first)
+        manager.pause(first)
+        try await waitForTransferToSettle(first, in: manager)
+        manager.download(second)
+        guard case .failed = manager.state(for: second) else {
+            return XCTFail("Expected the paused source to block the second one")
+        }
+
+        manager.cancel(first)
+        manager.download(second)
+        XCTAssertTrue(manager.state(for: second).isDownloading)
+
+        manager.cancel(second)
+        try await waitForTransferToSettle(second, in: manager)
     }
 
     func test_inactiveCancelRestoresDownloadedWhenDestinationExists() throws {
@@ -144,25 +182,23 @@ final class ModelDownloadManagerTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: ambiguousLegacyDirectory.path))
     }
 
-    /// An install under any known alias short-circuits `download` without starting a transfer, and
+    /// An installed destination short-circuits `download` without starting a transfer, and
     /// deleting that file lets the untracked dynamic state fall back to "not installed".
-    func test_downloadOfInstalledAliasPublishesDownloadedThenDeleteReturnsToIdle() throws {
-        let aliasName = "cotabby-test-alias-\(UUID().uuidString).gguf"
-        try "installed".write(to: tempDir.appendingPathComponent(aliasName), atomically: true, encoding: .utf8)
+    func test_downloadOfInstalledModelPublishesDownloadedThenDeleteReturnsToIdle() throws {
+        let filename = "cotabby-test-\(UUID().uuidString).gguf"
+        try "installed".write(to: tempDir.appendingPathComponent(filename), atomically: true, encoding: .utf8)
         let manager = makeManager()
         let model = DownloadableRuntimeModel(
-            filename: "cotabby-test-\(UUID().uuidString).gguf",
-            displayName: "Aliased",
-            downloadURL: try XCTUnwrap(URL(string: "https://example.com/aliased.gguf")),
-            approximateSizeInGigabytes: 1,
-            alternateFilenames: [aliasName]
+            filename: filename,
+            displayName: "Installed",
+            downloadURL: try XCTUnwrap(URL(string: "https://example.com/installed.gguf")),
+            approximateSizeInGigabytes: 1
         )
 
         manager.download(model)
-        XCTAssertEqual(manager.modelStates[model.id], .downloaded)
+        XCTAssertEqual(manager.state(for: model), .downloaded)
 
-        manager.deleteModel(filename: aliasName)
-        XCTAssertNil(manager.modelStates[model.id])
+        manager.deleteModel(filename: filename)
         XCTAssertEqual(manager.state(for: model), .idle)
     }
 
@@ -172,33 +208,11 @@ final class ModelDownloadManagerTests: XCTestCase {
 
         manager.pause(model)
 
-        XCTAssertNil(manager.modelStates[model.id])
         XCTAssertEqual(manager.state(for: model), .idle)
     }
 
-    func test_installedModelOptions_listsLoadableGGUFsSortedAndSkipsSidecars() throws {
-        let fileManager = FileManager.default
-        let nested = tempDir.appendingPathComponent("nested", isDirectory: true)
-        try fileManager.createDirectory(at: nested, withIntermediateDirectories: true)
-        try fileManager.createDirectory(
-            at: tempDir.appendingPathComponent("directory.gguf", isDirectory: true),
-            withIntermediateDirectories: true
-        )
-        for relativePath in ["b-model.gguf", "a-model.GGUF", "nested/c-model.gguf", "mmproj-vision.gguf", "notes.txt"] {
-            try "x".write(to: tempDir.appendingPathComponent(relativePath), atomically: true, encoding: .utf8)
-        }
-        let manager = makeManager()
-
-        XCTAssertEqual(
-            manager.installedModelOptions().map(\.filename),
-            ["a-model.GGUF", "b-model.gguf", "c-model.gguf"]
-        )
-    }
-
     private func makeManager() -> ModelDownloadManager {
-        let manager = ModelDownloadManager(runtimeDirectoryURL: tempDir)
-        Self.retainedManagers.append(manager)
-        return manager
+        TestLifetime.retain(ModelDownloadManager(runtimeDirectoryURL: tempDir))
     }
 
     private func makeModel(source: String) throws -> DownloadableRuntimeModel {

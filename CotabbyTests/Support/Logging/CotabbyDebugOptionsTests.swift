@@ -2,8 +2,9 @@ import Foundation
 import XCTest
 @testable import Cotabby
 
-/// Locks the developer-diagnostics gate and the logging verbosity floor: the launch-argument
-/// contract, the documented `COTABBY_LOG_LEVEL` precedence, and the swift-log-to-OSLog bridge.
+/// Locks the logging verbosity floor: the documented `COTABBY_LOG_LEVEL` precedence over the
+/// `-cotabby-debug` default, the swift-log-to-OSLog bridge that applies it, and the once-only
+/// logging bootstrap.
 ///
 /// Environment-variable tests mutate the process environment through `setenv`/`unsetenv` and
 /// restore the prior value before returning; XCTest runs the methods in this bundle serially, so
@@ -36,33 +37,12 @@ final class CotabbyDebugOptionsTests: XCTestCase {
 
     // MARK: - Debug gate
 
-    func test_launchArgument_matchesDocumentedFlag() {
-        XCTAssertEqual(CotabbyDebugOptions.launchArgument, "-cotabby-debug")
-    }
-
     /// This suite really does run with `-cotabby-debug`: the scheme's test action inherits the run
     /// action's arguments. Capture artifacts must still never reach the user's Desktop folder from a
     /// test run — both because they are clutter and because the consent gate on an unapproved bundle
     /// path blocks the first enumeration and hangs the whole run.
     func test_desktopCaptureArtifactsAreNeverWrittenUnderXCTest() {
         XCTAssertFalse(CotabbyDebugOptions.isWritingDesktopCaptureArtifacts)
-    }
-
-    func test_areOverlaysAvailable_isCompiledInOnlyForDebugBuilds() {
-        // The test bundle is compiled in the same configuration as its host app.
-        #if DEBUG
-        XCTAssertTrue(CotabbyDebugOptions.areOverlaysAvailable)
-        #else
-        XCTAssertFalse(CotabbyDebugOptions.areOverlaysAvailable)
-        #endif
-    }
-
-    func test_log_staysQuietWhenDebugModeIsOff() throws {
-        try XCTSkipIf(CotabbyDebugOptions.isEnabled, "Runner was launched with -cotabby-debug")
-
-        // The guard is the privacy gate: without the explicit launch argument this must be a
-        // no-op rather than writing diagnostics anywhere.
-        CotabbyDebugOptions.log("coverage probe, should never be emitted")
     }
 
     // MARK: - Verbosity floor precedence
@@ -114,11 +94,6 @@ final class CotabbyDebugOptionsTests: XCTestCase {
 
     // MARK: - Logger plumbing
 
-    func test_llmIOLabel_isTheReservedRoutingContract() {
-        // FileLogHandler routing and the jq-based debugging workflow both key off this label.
-        XCTAssertEqual(CotabbyLogger.llmIOLabel, "com.cotabby.llm-io")
-    }
-
     func test_bootstrap_isIdempotent() {
         // The host app already bootstrapped logging at launch; repeated calls must be safe no-ops
         // (LoggingSystem traps on a second real bootstrap, so this locks the once-only guard).
@@ -132,46 +107,5 @@ final class CotabbyDebugOptionsTests: XCTestCase {
         let handler = OSLogHandler(label: "com.cotabby.test-floor")
 
         XCTAssertEqual(handler.logLevel.rawValue, CotabbyDebugOptions.minimumLogLevel.rawValue)
-    }
-
-    func test_osLogHandler_acceptsExplicitFloor() {
-        let handler = OSLogHandler(label: "com.cotabby.test-floor", logLevel: .critical)
-
-        XCTAssertEqual(handler.logLevel.rawValue, "critical")
-    }
-
-    func test_osLogHandler_metadataSubscriptReadsAndWrites() {
-        var handler = OSLogHandler(label: "com.cotabby.test-metadata")
-
-        XCTAssertNil(handler[metadataKey: "request_id"])
-
-        handler[metadataKey: "request_id"] = .string("req_test1234")
-        XCTAssertEqual(handler[metadataKey: "request_id"], .string("req_test1234"))
-
-        handler[metadataKey: "request_id"] = nil
-        XCTAssertNil(handler[metadataKey: "request_id"])
-    }
-
-    func test_loggerCopy_canLowerItsOwnFloorWithoutLeakingGlobally() {
-        // Logger is a value type: a call site may locally drop the floor to trace and emit at
-        // every level (exercising the full OSLog bridge switch) without mutating the shared
-        // logger's configuration.
-        var logger = CotabbyLogger.debug
-        logger.logLevel = .trace
-
-        logger.trace("bridge probe: trace")
-        logger.debug("bridge probe: debug")
-        logger.info("bridge probe: info")
-        logger.notice("bridge probe: notice")
-        logger.warning("bridge probe: warning")
-        logger.error("bridge probe: error")
-        logger.critical("bridge probe: critical")
-
-        XCTAssertEqual(logger.logLevel.rawValue, "trace")
-        XCTAssertEqual(
-            CotabbyLogger.debug.logLevel.rawValue,
-            CotabbyDebugOptions.minimumLogLevel.rawValue,
-            "Mutating a copied logger must not change the shared instance's floor"
-        )
     }
 }
