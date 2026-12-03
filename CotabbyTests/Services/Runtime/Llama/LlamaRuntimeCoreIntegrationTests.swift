@@ -86,6 +86,31 @@ final class LlamaRuntimeCoreIntegrationTests: XCTestCase {
         }
     }
 
+    /// A retry bans the opening token of an answer that came back empty. After a completed word
+    /// that token can be the only spelling of the bytes being replayed, and the ban must then not
+    /// leave the sampler with nothing to choose.
+    func testRetryBanningTheReplayedWordDoesNotFailTheDecode() throws {
+        let core = try makeCore()
+        defer { core.shutdown() }
+        let prompts = [
+            "Thank you for your understanding",
+            "The meeting will take approximately",
+            "I really appreciate everything",
+            "The permit was issued by the government"
+        ]
+
+        for prompt in prompts {
+            core.resetPromptCache()
+            let first = try core.generate(prompt: prompt, options: options)
+            var retry = options
+            retry.bannedSeedToken = try XCTUnwrap(first.firstToken)
+            XCTAssertNoThrow(
+                try core.generate(prompt: prompt, cachedPrefixBytes: prompt.utf8.count, options: retry),
+                prompt
+            )
+        }
+    }
+
     /// Each transition starts with a generated tail still in native KV. Appending, retokenizing,
     /// and shortening must restore only the shared prompt or fall back to a fresh sequence; the
     /// previous prediction must never become context merely because it remains allocated.

@@ -142,7 +142,7 @@ index 1b2aca3..673e8de 100644
  ## Requirements
  
 diff --git a/Sources/CotabbyInferenceEngine/CotabbyInferenceEngine.cpp b/Sources/CotabbyInferenceEngine/CotabbyInferenceEngine.cpp
-index 5fc867f..b057c89 100644
+index 5fc867f..9cbd35b 100644
 --- a/Sources/CotabbyInferenceEngine/CotabbyInferenceEngine.cpp
 +++ b/Sources/CotabbyInferenceEngine/CotabbyInferenceEngine.cpp
 @@ -1,8 +1,10 @@
@@ -213,7 +213,7 @@ index 5fc867f..b057c89 100644
  
      // One product sequence with a monotonically changing external identity. The mutex protects
      // create/destroy and lookup; callers still must not destroy the sequence while another method
-@@ -166,6 +197,104 @@ struct CotabbyInferenceEngine::Impl {
+@@ -166,6 +197,105 @@ struct CotabbyInferenceEngine::Impl {
      // prefill, trim, and reset, while cancellation only touches the sequence's atomic flag.
      std::mutex decode_mutex;
  
@@ -235,9 +235,10 @@ index 5fc867f..b057c89 100644
 +
 +    // Hard-constrain only the short replay prefix. A compatible token may finish the typed
 +    // prefix and include new letters, or may cover only its first bytes (byte fallback).
-+    bool maskCompletionPrefix(const SequenceState& seq, int logits_row) const {
++    bool maskCompletionPrefix(const SequenceState& seq, int logits_row, llama_token avoided = -1) const {
 +        if (seq.completion_prefix.empty()) return true;
-+        const auto allowed = healing_vocabulary.matchingTokens(seq.completion_prefix.remaining(), seq.single_line);
++        const auto allowed = healing_vocabulary.matchingTokens(
++            seq.completion_prefix.remaining(), seq.single_line, avoided);
 +        if (allowed.empty()) return false;
 +        float* logits = llama_get_logits_ith(shared_ctx, logits_row);
 +        if (!logits) return false;
@@ -318,7 +319,7 @@ index 5fc867f..b057c89 100644
      SequenceState* findSequence(int32_t id) {
          std::lock_guard<std::mutex> lock(sequence_mutex);
          return sequence && sequence->external_id == id ? sequence.get() : nullptr;
-@@ -246,6 +375,7 @@ struct CotabbyInferenceEngine::Impl {
+@@ -246,6 +376,7 @@ struct CotabbyInferenceEngine::Impl {
          nonprintable_bias.clear();
          linebreak_bias.clear();
          starts_new_word.clear();
@@ -326,7 +327,7 @@ index 5fc867f..b057c89 100644
          if (!vocab) return;
  
          const int32_t n = llama_vocab_n_tokens(vocab);
-@@ -256,6 +386,7 @@ struct CotabbyInferenceEngine::Impl {
+@@ -256,6 +387,7 @@ struct CotabbyInferenceEngine::Impl {
          const llama_token bos_token = llama_vocab_bos(vocab);
  
          char piece[64];
@@ -334,7 +335,7 @@ index 5fc867f..b057c89 100644
          for (llama_token t = 0; t < n; ++t) {
              const bool is_eog = llama_vocab_is_eog(vocab, t);
  
-@@ -282,6 +413,11 @@ struct CotabbyInferenceEngine::Impl {
+@@ -282,6 +414,11 @@ struct CotabbyInferenceEngine::Impl {
                  }
              }
  
@@ -346,7 +347,7 @@ index 5fc867f..b057c89 100644
              const int written = llama_token_to_piece(vocab, t, piece, sizeof(piece), 0, false);
              if (written <= 0) {
                  continue;
-@@ -299,6 +435,16 @@ struct CotabbyInferenceEngine::Impl {
+@@ -299,6 +436,16 @@ struct CotabbyInferenceEngine::Impl {
                  }
              }
          }
@@ -363,7 +364,7 @@ index 5fc867f..b057c89 100644
      }
  
      // Masks every "starts a new word" token (decoded text begins with whitespace) in the logits
-@@ -424,6 +570,8 @@ EngineStatus CotabbyInferenceEngine::loadModel(const char* path, int gpu_layers,
+@@ -424,6 +571,8 @@ EngineStatus CotabbyInferenceEngine::loadModel(const char* path, int gpu_layers,
      impl_->context_window_tokens = context_window_tokens;
      impl_->batch_size = batch_size;
      impl_->gpu_layer_count = gpu_layers;
@@ -372,7 +373,7 @@ index 5fc867f..b057c89 100644
      // Performance cores only — see resolveDecodeThreadCount. hardware_concurrency() counted
      // every logical core including efficiency cores, which both slows barriered matmuls and
      // burns extra package power for nothing when layers are Metal-offloaded anyway.
-@@ -471,6 +619,7 @@ void CotabbyInferenceEngine::unloadModel() {
+@@ -471,6 +620,7 @@ void CotabbyInferenceEngine::unloadModel() {
      }
      impl_->vocab = nullptr;
      impl_->model_path.clear();
@@ -380,7 +381,7 @@ index 5fc867f..b057c89 100644
  
      if (impl_->backend_initialized) {
          llama_backend_free();
-@@ -495,6 +644,7 @@ int32_t CotabbyInferenceEngine::createSequence(SamplingConfig config) {
+@@ -495,6 +645,7 @@ int32_t CotabbyInferenceEngine::createSequence(SamplingConfig config) {
      auto state = std::make_unique<SequenceState>();
      state->external_id = id;
      state->sampler = sampler;
@@ -388,7 +389,7 @@ index 5fc867f..b057c89 100644
      impl_->sequence = std::move(state);
      return id;
  }
-@@ -521,25 +671,76 @@ void CotabbyInferenceEngine::destroySequence(int32_t sequence_id) {
+@@ -521,25 +672,76 @@ void CotabbyInferenceEngine::destroySequence(int32_t sequence_id) {
  // Tokenization
  // ---------------------------------------------------------------------------
  
@@ -469,7 +470,7 @@ index 5fc867f..b057c89 100644
          );
  
          if (n > 0) {
-@@ -574,6 +775,9 @@ EngineStatus CotabbyInferenceEngine::decodePrompt(int32_t sequence_id,
+@@ -574,6 +776,9 @@ EngineStatus CotabbyInferenceEngine::decodePrompt(int32_t sequence_id,
  
      SequenceState* seq = impl_->findSequence(sequence_id);
      if (!seq) return EngineStatus::error;
@@ -479,7 +480,7 @@ index 5fc867f..b057c89 100644
  
      if (seq->cancelled.load(std::memory_order_acquire)) {
          return EngineStatus::cancelled;
-@@ -587,6 +791,12 @@ EngineStatus CotabbyInferenceEngine::decodePrompt(int32_t sequence_id,
+@@ -587,6 +792,12 @@ EngineStatus CotabbyInferenceEngine::decodePrompt(int32_t sequence_id,
      int cursor = 0;
      int end = token_count;
      int total_end_position = start_position + token_count;
@@ -492,7 +493,7 @@ index 5fc867f..b057c89 100644
  
      while (cursor < end) {
          if (seq->cancelled.load(std::memory_order_acquire)) {
-@@ -595,6 +805,10 @@ EngineStatus CotabbyInferenceEngine::decodePrompt(int32_t sequence_id,
+@@ -595,6 +806,10 @@ EngineStatus CotabbyInferenceEngine::decodePrompt(int32_t sequence_id,
          }
  
          int chunk_end = std::min(cursor + batch_cap, end);
@@ -503,7 +504,7 @@ index 5fc867f..b057c89 100644
          int chunk_size = chunk_end - cursor;
  
          batch.n_tokens = static_cast<int32_t>(chunk_size);
-@@ -612,31 +826,52 @@ EngineStatus CotabbyInferenceEngine::decodePrompt(int32_t sequence_id,
+@@ -612,31 +827,54 @@ EngineStatus CotabbyInferenceEngine::decodePrompt(int32_t sequence_id,
          }
  
          if (llama_decode(impl_->shared_ctx, batch) != 0) {
@@ -537,13 +538,15 @@ index 5fc867f..b057c89 100644
      // a new one. The flag clears after this single token.
 -    if (seq->force_word_continuation) {
 +    const bool healing = !seq->completion_prefix.empty();
-+    if (healing && !impl_->maskCompletionPrefix(*seq, -1)) return EngineStatus::error;
++    if (healing && !impl_->maskCompletionPrefix(*seq, -1, seq->banned_seed_token)) return EngineStatus::error;
 +    if (!healing && seq->force_word_continuation) {
          impl_->maskNewWordStarts(-1);
          seq->force_word_continuation = false;
      }
++    // While healing, the prefix mask above has already applied the ban as far as the typed bytes
++    // allow. Masking it again could leave no token at all and fail the decode.
 +    if (seq->banned_seed_token >= 0) {
-+        impl_->maskToken(seq->banned_seed_token, -1);
++        if (!healing) impl_->maskToken(seq->banned_seed_token, -1);
 +        seq->banned_seed_token = -1;
 +    }
  
@@ -559,7 +562,7 @@ index 5fc867f..b057c89 100644
      seq->has_seed_token = true;
      seq->has_pending_input = false;
  
-@@ -668,6 +903,10 @@ SampleResult CotabbyInferenceEngine::sampleNext(int32_t sequence_id) {
+@@ -668,6 +906,10 @@ SampleResult CotabbyInferenceEngine::sampleNext(int32_t sequence_id) {
          result.is_eos = true;
          return result;
      }
@@ -570,7 +573,7 @@ index 5fc867f..b057c89 100644
  
      if (seq->cancelled.load(std::memory_order_acquire)) {
          result.was_cancelled = true;
-@@ -732,20 +971,37 @@ SampleResult CotabbyInferenceEngine::sampleNext(int32_t sequence_id) {
+@@ -732,20 +974,37 @@ SampleResult CotabbyInferenceEngine::sampleNext(int32_t sequence_id) {
      batch.logits[0] = 1;
  
      const int status = llama_decode(impl_->shared_ctx, batch);
@@ -610,7 +613,7 @@ index 5fc867f..b057c89 100644
              seq->last_piece.resize(64);
              while (true) {
                  const int written = llama_token_to_piece(
-@@ -775,7 +1031,6 @@ SampleResult CotabbyInferenceEngine::sampleNext(int32_t sequence_id) {
+@@ -775,7 +1034,6 @@ SampleResult CotabbyInferenceEngine::sampleNext(int32_t sequence_id) {
  
      // Feedback decode advanced KV by one position; record the just-sampled
      // token as input for the next call.
@@ -618,7 +621,7 @@ index 5fc867f..b057c89 100644
      seq->pending_input_token = result.token;
      seq->has_pending_input = true;
      return result;
-@@ -789,6 +1044,10 @@ bool CotabbyInferenceEngine::trimKV(int32_t sequence_id, int keep_positions) {
+@@ -789,6 +1047,10 @@ bool CotabbyInferenceEngine::trimKV(int32_t sequence_id, int keep_positions) {
      if (!impl_->shared_ctx) return false;
      SequenceState* seq = impl_->findSequence(sequence_id);
      if (!seq) return false;
@@ -629,7 +632,7 @@ index 5fc867f..b057c89 100644
  
      llama_memory_t memory = llama_get_memory(impl_->shared_ctx);
      if (!memory) return false;
-@@ -796,20 +1055,34 @@ bool CotabbyInferenceEngine::trimKV(int32_t sequence_id, int keep_positions) {
+@@ -796,20 +1058,34 @@ bool CotabbyInferenceEngine::trimKV(int32_t sequence_id, int keep_positions) {
      // Serialize with prompt and feedback decode; never remove KV while llama is mutating it.
      std::lock_guard<std::mutex> lock(impl_->decode_mutex);
  
@@ -670,7 +673,7 @@ index 5fc867f..b057c89 100644
      }
      return ok;
  }
-@@ -822,6 +1095,31 @@ void CotabbyInferenceEngine::setForceWordContinuation(int32_t sequence_id, bool
+@@ -822,6 +1098,31 @@ void CotabbyInferenceEngine::setForceWordContinuation(int32_t sequence_id, bool
      }
  }
  
@@ -702,7 +705,7 @@ index 5fc867f..b057c89 100644
  void CotabbyInferenceEngine::setComputeLogprob(int32_t sequence_id, bool enabled) {
      if (!impl_) return;
      SequenceState* seq = impl_->findSequence(sequence_id);
-@@ -835,9 +1133,12 @@ void CotabbyInferenceEngine::setComputeLogprob(int32_t sequence_id, bool enabled
+@@ -835,9 +1136,12 @@ void CotabbyInferenceEngine::setComputeLogprob(int32_t sequence_id, bool enabled
  // ---------------------------------------------------------------------------
  
  void CotabbyInferenceEngine::cancelSequence(int32_t sequence_id) {
@@ -718,7 +721,7 @@ index 5fc867f..b057c89 100644
      }
  }
  
-@@ -860,3 +1161,16 @@ int CotabbyInferenceEngine::getThreadCount() const {
+@@ -860,3 +1164,16 @@ int CotabbyInferenceEngine::getThreadCount() const {
  int CotabbyInferenceEngine::getGPULayerCount() const {
      return impl_->gpu_layer_count;
  }
@@ -737,10 +740,10 @@ index 5fc867f..b057c89 100644
 +}
 diff --git a/Sources/CotabbyInferenceEngine/TokenHealing.cpp b/Sources/CotabbyInferenceEngine/TokenHealing.cpp
 new file mode 100644
-index 0000000..20db5a6
+index 0000000..1fa37b1
 --- /dev/null
 +++ b/Sources/CotabbyInferenceEngine/TokenHealing.cpp
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,96 @@
 +#include "TokenHealing.h"
 +
 +#include <algorithm>
@@ -765,7 +768,8 @@ index 0000000..20db5a6
 +    entries_ = {};
 +}
 +
-+std::vector<int32_t> TokenHealingVocabulary::matchingTokens(std::string_view prefix, bool single_line) const {
++std::vector<int32_t> TokenHealingVocabulary::matchingTokens(std::string_view prefix, bool single_line,
++                                                            int32_t avoided) const {
 +    std::vector<int32_t> matches;
 +    if (prefix.empty()) return matches;
 +
@@ -788,7 +792,7 @@ index 0000000..20db5a6
 +    // boundary instead. Exact replay remains allowed, so a completed word can end normally.
 +    // Ignore line-break tokens before choosing this branch: a covering token that the sampler
 +    // later forbids must not prevent a valid shorter spelling from being replayed.
-+    if (!matches.empty()) return matches;
++    if (!matches.empty()) return withoutAvoided(std::move(matches), avoided);
 +
 +    // Multi-token/byte-fallback text may have no covering token. Only then allow shorter pieces;
 +    // the next step applies this same rule to the remaining bytes. Include duplicate spellings.
@@ -797,6 +801,13 @@ index 0000000..20db5a6
 +        for (auto it = lowerBound(fragment); it != entries_.end() && it->piece == fragment; ++it) {
 +            if (!single_line || !it->contains_line_break) matches.push_back(it->token);
 +        }
++    }
++    return withoutAvoided(std::move(matches), avoided);
++}
++
++std::vector<int32_t> TokenHealingVocabulary::withoutAvoided(std::vector<int32_t> matches, int32_t avoided) {
++    if (std::any_of(matches.begin(), matches.end(), [&](int32_t token) { return token != avoided; })) {
++        matches.erase(std::remove(matches.begin(), matches.end(), avoided), matches.end());
 +    }
 +    return matches;
 +}
@@ -831,10 +842,10 @@ index 0000000..20db5a6
 +} // namespace cotabby
 diff --git a/Sources/CotabbyInferenceEngine/TokenHealing.h b/Sources/CotabbyInferenceEngine/TokenHealing.h
 new file mode 100644
-index 0000000..15712fb
+index 0000000..387ef72
 --- /dev/null
 +++ b/Sources/CotabbyInferenceEngine/TokenHealing.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,60 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -865,9 +876,14 @@ index 0000000..15712fb
 +    /// Returns tokens covering the complete remaining prefix, including exact replay. Falls back
 +    /// to shorter matching pieces only when no covering token exists (e.g. byte-fallback text).
 +    /// Empty/control tokens must not be indexed: they would make no progress through the prefix.
-+    std::vector<int32_t> matchingTokens(std::string_view prefix, bool single_line = false) const;
++    /// `avoided` is left out only while another candidate remains: the prefix is already in the
++    /// user's document, so a banned token that is its sole spelling still has to replay it.
++    std::vector<int32_t> matchingTokens(std::string_view prefix, bool single_line = false,
++                                        int32_t avoided = -1) const;
 +
 +private:
++    static std::vector<int32_t> withoutAvoided(std::vector<int32_t> matches, int32_t avoided);
++
 +    std::vector<Entry> entries_;
 +};
 +
@@ -891,7 +907,7 @@ index 0000000..15712fb
 +
 +} // namespace cotabby
 diff --git a/Sources/CotabbyInferenceEngine/include/CotabbyInferenceEngine.h b/Sources/CotabbyInferenceEngine/include/CotabbyInferenceEngine.h
-index 383bcaf..c1f4e36 100644
+index 383bcaf..052968a 100644
 --- a/Sources/CotabbyInferenceEngine/include/CotabbyInferenceEngine.h
 +++ b/Sources/CotabbyInferenceEngine/include/CotabbyInferenceEngine.h
 @@ -40,6 +40,15 @@ enum class EngineStatus : int {
@@ -931,17 +947,18 @@ index 383bcaf..c1f4e36 100644
      // Prompt decoding
      EngineStatus decodePrompt(int32_t sequence_id,
                                const int32_t* tokens, int token_count,
-@@ -80,6 +103,9 @@ public:
+@@ -80,6 +103,10 @@ public:
      // the constraint clears. Set this before `decodePrompt`, which samples the first (seed) token.
      void setForceWordContinuation(int32_t sequence_id, bool enabled);
  
 +    // Masks `token` from the next seed sample only (then clears). A negative token clears it.
++    // While a prompt is healed, a token that is the only spelling of the typed bytes stays allowed.
 +    void setBannedSeedToken(int32_t sequence_id, int32_t token);
 +
      // Controls whether `SampleResult.logprob` is computed for this sequence. Defaults to true
      // (the historical behavior). The log-probability costs two O(vocab-size) passes per generated
      // token, so callers whose confidence gating is disabled should pass false to skip it; results
-@@ -94,6 +120,7 @@ public:
+@@ -94,6 +121,7 @@ public:
      int getBatchSize() const;
      int getThreadCount() const;
      int getGPULayerCount() const;
@@ -1170,10 +1187,10 @@ index b7741ba..83380c8 100644
                FileManager.default.fileExists(atPath: path) else {
 diff --git a/Tests/TokenHealingTests.cpp b/Tests/TokenHealingTests.cpp
 new file mode 100644
-index 0000000..6fb140b
+index 0000000..ee964fd
 --- /dev/null
 +++ b/Tests/TokenHealingTests.cpp
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,82 @@
 +#include "../Sources/CotabbyInferenceEngine/TokenHealing.h"
 +
 +#include <algorithm>
@@ -1218,6 +1235,13 @@ index 0000000..6fb140b
 +    // available, or all logits become -infinity before the sampler can complete the replay.
 +    assert(sorted(line_breaks.matchingTokens("foo", true)) == std::vector<int32_t>({31}));
 +    assert(sorted(line_breaks.matchingTokens("oo", true)) == std::vector<int32_t>({32}));
++    // A retry bans the token that opened the unusable answer. Other spellings take its place, but
++    // the sole spelling of already-typed bytes must stay, or every logit would be -infinity.
++    assert(sorted(vocabulary.matchingTokens("sched", false, 2)) == std::vector<int32_t>({1, 3, 9}));
++    assert(sorted(vocabulary.matchingTokens("schedule", false, 2)) == std::vector<int32_t>({2}));
++    assert(sorted(vocabulary.matchingTokens("schedx", false, 4)) == std::vector<int32_t>({1, 9}));
++    assert(sorted(line_breaks.matchingTokens("oo", true, 32)) == std::vector<int32_t>({32}));
++
 +    assert(vocabulary.matchingTokens("xyz").empty());
 +    assert(vocabulary.matchingTokens("").empty());
 +
