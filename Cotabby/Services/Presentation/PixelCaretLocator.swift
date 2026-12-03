@@ -351,12 +351,24 @@ final class PixelCaretLocator {
                 lines: FrameLines(pitch: pitch, reportedPitch: measuredPitch, lineCount: lineCount, lineBox: lineBox)
             )
         }
-        let lineIndex = lineCount - 1
+        // A blank last line holds the caret only after a soft wrap at a trailing space. Text that
+        // ends in a glyph is painted up to the caret, so a frame with an empty box below its last
+        // painted line is stale: T3 Code (Electron, 2026-11-30) went on reporting a wrapped
+        // paragraph's frame one line low for up to two seconds after its composer grew upward, and
+        // reading the empty box as a blank last line put the ghost under the text, at its start.
+        // The caret then ends the lowest painted line, in the box that line was painted in.
+        let caretOnBlankLine = paintedCount < lineCount
+            && (request.paragraphTextBeforeCaret.last.map { $0 == " " || $0 == "\u{00A0}" } ?? true)
+        var lineIndex = lineCount - 1
+        if paintedCount < lineCount, !caretOnBlankLine, let pitch, pitch > 0 {
+            let inkTop = region.maxY - CGFloat(analysis.lines[paintedCount - 1].topRow) / scale
+            lineIndex = min(lineCount - 1, max(0, Int(((frame.maxY - inkTop) / pitch).rounded(.down))))
+        }
         let lineTop = frame.maxY - CGFloat(lineIndex) * (pitch ?? 0)
         let lineRect = CGRect(x: frame.minX, y: lineTop - lineBox, width: frame.width, height: lineBox)
 
         let caretX: CGFloat
-        if paintedCount < lineCount {
+        if caretOnBlankLine {
             // Blank last line: the caret is at the paragraph's content edge.
             caretX = frame.minX + (CGFloat(analysis.lines[0].inkLeftColumn) / scale - padding)
         } else {
@@ -368,7 +380,7 @@ final class PixelCaretLocator {
             caretX = Self.caretX(on: last, region: region, scale: scale, request: request)
         }
         guard caretX >= frame.minX - 1, caretX <= frame.maxX + request.spaceAdvance * 2 + 1 else { return nil }
-        let painted = paintedCount < lineCount ? nil : analysis.lines[paintedCount - 1]
+        let painted = caretOnBlankLine ? nil : analysis.lines[paintedCount - 1]
         let baseline = painted.flatMap {
             baselineOffset(of: $0, lineTop: lineRect.maxY, lineBox: lineBox, region: region, scale: scale)
         }
@@ -654,10 +666,10 @@ final class PixelCaretLocator {
 
     private func capture(_ requested: CGRect) async throws -> (Captured, CGRect) {
         let content = try await currentShareableContent()
-        let desktop = NSScreen.screens.map(\.frame).reduce(into: CGRect.null) { $0 = $0.union($1) }
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let scale = NSScreen.screens.first { $0.frame.contains(CGPoint(x: requested.midX, y: requested.midY)) }?.backingScaleFactor ?? 2
         let region = HostBaselineCalibrator.snappedToPixels(requested, scale: scale)
-        let regionCG = CGRect(x: region.minX, y: desktop.maxY - region.maxY, width: region.width, height: region.height)
+        let regionCG = DisplayCoordinateConverter.flippedGlobalRect(region, primaryDisplayHeight: primaryHeight)
         guard let display = content.displays.first(where: { $0.frame.contains(CGPoint(x: regionCG.midX, y: regionCG.midY)) }) else {
             throw LocatorError.noDisplay
         }

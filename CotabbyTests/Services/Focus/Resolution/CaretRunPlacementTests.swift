@@ -400,4 +400,26 @@ final class CaretRunPlacementTests: XCTestCase {
 
         XCTAssertEqual(result?.trailingGapCharacters, 0)
     }
+
+    /// T3 Code, 2026-11-30: a wrapped paragraph's first line anchored, its second did not, and the
+    /// caret (in the second) was parked on the first line's end. That placement is refused.
+    func testACaretPastAnAnchoredRunWithAnUnanchoredRunAfterItIsRefused() {
+        let parked = AXTextGeometryResolver.CaretRunPlacement(runIndex: 0, fraction: 1, mode: .partiallyAligned)
+        XCTAssertTrue(AXTextGeometryResolver.caretLiesInUnanchoredLaterRun(
+            placement: parked, runCount: 2,
+            runText: "it's better but somehow the suggestion still manage to appear",
+            runTextBeforeCaret: "it's better but somehow the suggestion still manage to appear under the"
+        ))
+        // At the run's own end, or with every run anchored, or with no run after it: kept.
+        XCTAssertFalse(AXTextGeometryResolver.caretLiesInUnanchoredLaterRun(
+            placement: parked, runCount: 2, runText: "the first line", runTextBeforeCaret: "the first line"
+        ))
+        XCTAssertFalse(AXTextGeometryResolver.caretLiesInUnanchoredLaterRun(
+            placement: .init(runIndex: 0, fraction: 1, mode: .aligned), runCount: 2,
+            runText: "the first line", runTextBeforeCaret: "the first line and more"
+        ))
+        XCTAssertFalse(AXTextGeometryResolver.caretLiesInUnanchoredLaterRun(
+            placement: parked, runCount: 1, runText: "the first line", runTextBeforeCaret: "the first line and more"
+        ))
+    }
 }

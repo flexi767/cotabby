@@ -455,6 +455,14 @@ struct AXTextGeometryResolver {
         let runTextBeforeCaret = Self.runTextBeforeCaret(
             in: parentText, runStartOffset: placementWithStart.runStartOffset, caretOffset: parentSelection.location
         )
+        if Self.caretLiesInUnanchoredLaterRun(
+            placement: placement,
+            runCount: textRuns.count,
+            runText: textRuns[placement.runIndex].text,
+            runTextBeforeCaret: runTextBeforeCaret
+        ) {
+            return nil
+        }
 
         // Electron editors may expose one AXStaticText child whose frame is the union of several
         // soft-wrapped lines. A proportional X inside that union has no relationship to the caret,
@@ -789,6 +797,24 @@ struct AXTextGeometryResolver {
     /// being credible (a large paste reflows everything anyway); the placement falls back to the
     /// trailing-edge snap and lets the next fresh walk correct it.
     private static let maximumExtrapolatedGapCharacters = 64
+
+    /// True when a partial mapping parked the caret on an earlier run's trailing edge although
+    /// more of its paragraph follows that run than the run holds: the caret's text is in a later
+    /// run that could not be anchored, and the earlier run's edge is a line or more off. Measured
+    /// 2026-11-30 in T3 Code: while a wrapped composer paragraph reflowed, its first line anchored
+    /// and its second did not, and the ghost jumped to the end of the first line on every such
+    /// poll. Another caret source answers instead.
+    static func caretLiesInUnanchoredLaterRun(
+        placement: CaretRunPlacement,
+        runCount: Int,
+        runText: String,
+        runTextBeforeCaret: String
+    ) -> Bool {
+        placement.mode == .partiallyAligned
+            && placement.fraction >= 1
+            && placement.runIndex < runCount - 1
+            && (runTextBeforeCaret as NSString).length > (runText as NSString).length
+    }
 
     /// Internal (not private) so the mapping math is unit-testable without live AX elements.
     static func caretRunPlacement(
