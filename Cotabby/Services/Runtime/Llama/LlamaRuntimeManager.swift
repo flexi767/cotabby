@@ -23,6 +23,31 @@ final class LlamaRuntimeManager: ObservableObject {
     private var cachedRuntime: PreparedLlamaRuntime?
     private var selectedModelFilename: String?
 
+    /// How long the runtime may go without a request before the model is unloaded, or nil to keep
+    /// it loaded for the app's lifetime. A loaded model holds about a gigabyte of KV cache and
+    /// compute buffers plus its mapped GGUF, while a user can leave a field idle for hours; the next
+    /// request (usually the prewarm when a field gains focus) loads it again. See
+    /// `scheduleIdleUnload()`.
+    private let idleUnloadDelay: Duration?
+    private var idleUnloadTask: Task<Void, Never>?
+    /// An idle unload still releasing native memory. Preparation waits for it, so a reload never
+    /// overlaps `LlamaRuntimeCore.shutdown`.
+    private var unloadTask: Task<Void, Never>?
+    /// Generation, prefill and chat requests currently using the runtime. The idle clock only
+    /// starts when this drops to zero.
+    private var activeRequestCount = 0
+
+    /// Hidden setting: seconds without a request before the model is unloaded; 0 keeps it loaded.
+    static let idleUnloadSecondsDefaultsKey = "cotabbyLlamaIdleUnloadSeconds"
+    static let defaultIdleUnloadSeconds = 600
+
+    /// The idle unload delay `defaults` asks for: the hidden setting when present, otherwise
+    /// `defaultIdleUnloadSeconds`; zero or a negative value disables idle unloading.
+    nonisolated static func idleUnloadDelay(from defaults: UserDefaults) -> Duration? {
+        let seconds = (defaults.object(forKey: idleUnloadSecondsDefaultsKey) as? Int) ?? defaultIdleUnloadSeconds
+        return seconds > 0 ? .seconds(seconds) : nil
+    }
+
     /// Read-only view of the model currently selected for autocomplete generation. Used by
     /// downstream observers (the performance metrics recorder) that want to label a recorded
     /// request with the actual GGUF filename, e.g. `Qwen3-0.6B-Q8_0.gguf`. Returns nil when no
@@ -34,16 +59,19 @@ final class LlamaRuntimeManager: ObservableObject {
     convenience init() {
         self.init(
             configuration: .default,
-            runtimeLocator: BundledRuntimeLocator()
+            runtimeLocator: BundledRuntimeLocator(),
+            idleUnloadDelay: Self.idleUnloadDelay(from: .standard)
         )
     }
 
     init(
         configuration: LlamaRuntimeConfiguration,
-        runtimeLocator: BundledRuntimeLocator
+        runtimeLocator: BundledRuntimeLocator,
+        idleUnloadDelay: Duration? = nil
     ) {
         self.configuration = configuration
         self.runtimeLocator = runtimeLocator
+        self.idleUnloadDelay = idleUnloadDelay
         core = LlamaRuntimeCore()
         refreshAvailableModels()
     }
@@ -117,6 +145,8 @@ final class LlamaRuntimeManager: ObservableObject {
         options: LlamaGenerationOptions,
         onPartialRawText: (@Sendable (String) -> Void)?
     ) async throws -> LlamaGenerationOutput {
+        beginRequest()
+        defer { endRequest() }
         _ = try await preparedRuntime()
 
         let core = self.core
@@ -184,6 +214,8 @@ final class LlamaRuntimeManager: ObservableObject {
         cachedPrefixBytes: Int? = nil,
         options: LlamaGenerationOptions
     ) async throws {
+        beginRequest()
+        defer { endRequest() }
         _ = try await preparedRuntime()
 
         let core = self.core
@@ -221,6 +253,8 @@ final class LlamaRuntimeManager: ObservableObject {
         maxTokens: Int,
         temperature: Double
     ) async throws -> LlamaGenerationOutput {
+        beginRequest()
+        defer { endRequest() }
         _ = try await preparedRuntime()
         let core = self.core
         // `get()` rethrows the core's failure, whose message says why there is no prompt.
@@ -236,6 +270,57 @@ final class LlamaRuntimeManager: ObservableObject {
             parsesSpecialTokens: true
         )
         return try await generate(prompt: prompt, options: options)
+    }
+
+    // MARK: - Idle unload
+
+    private func beginRequest() {
+        activeRequestCount += 1
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+    }
+
+    private func endRequest() {
+        activeRequestCount -= 1
+        if activeRequestCount == 0 {
+            scheduleIdleUnload()
+        }
+    }
+
+    /// Restarts the idle clock. When it runs out with no request in between, `unloadIfIdle()`
+    /// frees the model; the next request reloads it through `preparedRuntime()`.
+    private func scheduleIdleUnload() {
+        idleUnloadTask?.cancel()
+        guard let idleUnloadDelay else {
+            idleUnloadTask = nil
+            return
+        }
+        idleUnloadTask = Task { [weak self] in
+            try? await Task.sleep(for: idleUnloadDelay)
+            guard !Task.isCancelled else { return }
+            self?.unloadIfIdle()
+        }
+    }
+
+    /// Frees the loaded model if nothing is using or loading it. The published state goes back to
+    /// `.idle`, as after `stop()`, and native teardown runs off the main actor.
+    private func unloadIfIdle() {
+        idleUnloadTask = nil
+        guard activeRequestCount == 0, startupTask == nil, unloadTask == nil, cachedRuntime != nil else {
+            return
+        }
+        CotabbyLogger.runtime.info(
+            "Unloading idle model",
+            metadata: ["model": .string(cachedRuntime?.resolvedRuntime.modelDisplayName ?? "unknown")]
+        )
+        cachedRuntime = nil
+        diagnostics.lastLoadStatus = "Unloaded while idle"
+        state = .idle
+        let core = self.core
+        unloadTask = Task { [weak self] in
+            await Task.detached { core.shutdown(timeoutSeconds: 10) }.value
+            self?.unloadTask = nil
+        }
     }
 
     /// Cancels any retained prepared runtime and releases backend resources.
@@ -260,6 +345,8 @@ final class LlamaRuntimeManager: ObservableObject {
     }
 
     private func prepareForStop() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
         startupTask?.cancel()
         startupTask = nil
         startupModelFilename = nil
@@ -271,6 +358,9 @@ final class LlamaRuntimeManager: ObservableObject {
 
     /// Returns cached runtime metadata when available or performs one full preparation flow otherwise.
     private func preparedRuntime() async throws -> PreparedLlamaRuntime {
+        if let unloadTask {
+            await unloadTask.value
+        }
         let resolvedRuntime = try resolveSelectedRuntime()
         let requestedModelFilename = resolvedRuntime.modelFileURL.lastPathComponent
 
@@ -360,6 +450,11 @@ final class LlamaRuntimeManager: ObservableObject {
             apply(preparedRuntime)
             self.startupTask = nil
             startupModelFilename = nil
+            // A load at launch or after a model switch is not a request: start the idle clock so
+            // a model nobody types into does not stay resident.
+            if activeRequestCount == 0 {
+                scheduleIdleUnload()
+            }
             return preparedRuntime
         } catch is CancellationError {
             self.startupTask = nil

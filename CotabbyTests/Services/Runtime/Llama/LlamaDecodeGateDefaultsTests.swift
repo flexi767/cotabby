@@ -44,4 +44,22 @@ final class LlamaDecodeGateDefaultsTests: XCTestCase {
         defaults.set(true, forKey: LlamaSuggestionEngine.argmaxStopDisabledKey)
         XCTAssertFalse(LlamaSuggestionEngine.resolvedStopAtArgmaxEOG(defaults))
     }
+
+    /// The runtime unloads an idle model after ten minutes unless `defaults write` says otherwise.
+    func test_idleUnloadDelay_defaultsToTenMinutes() {
+        XCTAssertEqual(LlamaRuntimeManager.idleUnloadDelay(from: defaults), .seconds(600))
+    }
+
+    func test_idleUnloadDelay_overrideWins() {
+        defaults.set(90, forKey: LlamaRuntimeManager.idleUnloadSecondsDefaultsKey)
+        XCTAssertEqual(LlamaRuntimeManager.idleUnloadDelay(from: defaults), .seconds(90))
+    }
+
+    /// Zero (or a negative value) keeps the model loaded for the app's lifetime.
+    func test_idleUnloadDelay_zeroDisables() {
+        defaults.set(0, forKey: LlamaRuntimeManager.idleUnloadSecondsDefaultsKey)
+        XCTAssertNil(LlamaRuntimeManager.idleUnloadDelay(from: defaults))
+        defaults.set(-5, forKey: LlamaRuntimeManager.idleUnloadSecondsDefaultsKey)
+        XCTAssertNil(LlamaRuntimeManager.idleUnloadDelay(from: defaults))
+    }
 }
