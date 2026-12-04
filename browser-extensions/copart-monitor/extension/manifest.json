@@ -1,19 +1,40 @@
 {
   "manifest_version": 3,
   "name": "Copart Auktionsmonitor",
-  "description": "Liest und speichert den Gebotsverlauf der geöffneten Copart-Auktionen.",
-  "version": "1.0.0",
-  "permissions": ["storage", "scripting", "alarms"],
-  "host_permissions": ["https://hebrosauto.caria.bg/*"],
+  "description": "Liest und speichert den Gebotsverlauf der ge\u00f6ffneten Copart-Auktionen.",
+  "version": "1.1.0",
+  "permissions": [
+    "storage",
+    "scripting",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://hebrosauto.caria.bg/*",
+    "https://suchen.mobile.de/*"
+  ],
   "background": {
     "service_worker": "sync.js"
   },
   "content_scripts": [
     {
-      "matches": ["https://g2auction.copart.de/g2/*"],
+      "matches": [
+        "https://g2auction.copart.de/g2/*"
+      ],
       "all_frames": true,
-      "js": ["capture.js", "dashboard.js"],
+      "js": [
+        "capture.js",
+        "dashboard.js"
+      ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://hebrosauto.caria.bg/admin/*"
+      ],
+      "js": [
+        "caria-market.js"
+      ],
+      "run_at": "document_start"
     }
   ]
 }

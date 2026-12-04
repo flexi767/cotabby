@@ -87,6 +87,7 @@
       id: crypto.randomUUID(), revision: 0, lot: lot.number, lane: lot.lane, title: lot.title,
       startedObservingAt: now, updatedAt: now, closedAt: null, closingReserve: null, closingBidCents: null,
       openingBidCents: null, vat: null,
+      coverage: lot.cohort.length || lot.outcomeLabel ? 'partial' : lot.openingBidCents !== null ? 'opening' : 'unknown',
       bids: [], firstBidAt: null, lastBidAt: null, reserve: null, reserveLabel: null, reserveChanges: [],
       outcomeLabel: null,
     };

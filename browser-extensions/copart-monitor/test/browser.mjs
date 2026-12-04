@@ -9,9 +9,11 @@ const extension = fileURLToPath(new URL('../extension', import.meta.url));
 const base = 'https://g2auction.copart.de/g2/';
 let context;
 try {
+  const executablePath = process.env.COPART_BROWSER;
   context = await chromium.launchPersistentContext(profile, {
-    channel: 'chromium', headless: true,
-    args: ['--disable-extensions-except=' + extension, '--load-extension=' + extension],
+    ...(executablePath ? { executablePath } : { channel: 'chromium' }), headless: true,
+    args: ['--disable-extensions-except=' + extension, '--load-extension=' + extension,
+      '--host-resolver-rules=MAP suchen.mobile.de 127.0.0.1'],
   });
   const doc = `<!doctype html><html lang="de"><meta charset="utf-8"><body>
     <widget><lot-header><section id="lotDesc-COPARTDE01B">
@@ -35,6 +37,9 @@ try {
   let rejectedLot;
   const sent = [];
   await context.route('https://hebrosauto.caria.bg/**', route => {
+    if (new URL(route.request().url()).pathname === '/admin/tools/copart-auctions') {
+      return route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Copart auction fixture</title>' });
+    }
     const records = route.request().postDataJSON();
     if (route.request().method() === 'POST') sent.push(records);
     return route.fulfill({
@@ -49,6 +54,9 @@ try {
   await iframe.getByRole('button', { name: 'Auktionsmonitor', exact: true }).click();
   assert.match(await iframe.getByRole('listitem').innerText(), /50740001.*Test car/s);
   assert.match(await iframe.getByRole('listitem').innerText(), /2 beobachtete Gebote/);
+  await iframe.getByText('Teilweise beobachtet', { exact: true }).waitFor();
+  await iframe.getByText(/Monitor gestartet/).waitFor();
+  await iframe.getByText(/1 ausstehende Lose/).waitFor();
   const frame = page.frames().find(frame => frame.url() === base);
   assert(frame);
   const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
@@ -97,10 +105,11 @@ try {
   assert(stored.closedAt >= stored.lastBidAt);
   assert.equal(await frame.evaluate(() => window.bidEvents), 0);
   await worker.evaluate(() => flush());
-  assert.match(await iframe.locator('#sync').innerText(), /ausstehend/);
+  await iframe.getByText(/Caria-Synchronisierung ausstehend/).waitFor();
   dealerReady = true;
   await worker.evaluate(() => flush());
-  await iframe.getByText('In Caria gespeichert', { exact: true }).waitFor({ timeout: 5000 });
+  await iframe.getByText('In Caria gespeichert · 0 ausstehende Lose', { exact: true }).waitFor({ timeout: 5000 });
+  await iframe.getByText(/Zuletzt synchronisiert/).waitFor();
   assert.deepEqual(sent.at(-1), [stored]);
   assert.equal(await worker.evaluate(async () =>
     Object.keys(await chrome.storage.local.get(null)).filter(key => key.startsWith('copart:')).length), 0);
@@ -137,9 +146,52 @@ try {
   assert(closed.closedAt >= closed.lastBidAt);
   rejectedLot = '50740002';
   await worker.evaluate(() => flush());
-  assert.match(await iframe.locator('#sync').innerText(), /abgelehnt/);
+  await iframe.getByText(/Caria hat Beobachtungen abgelehnt · 1 ausstehende Lose/).waitFor();
   assert(await latest('50740002'));
   assert.equal(await latest('50740003'), undefined);
+  await context.unroute(base);
+  const openingDoc = doc.replace('<text>Bieten!</text><text>Tschechie...</text>', '<text>Startgebot</text>')
+    .replace('class="previousBidsDetails"', 'class="unused-previous-bids"');
+  await context.route(base, route => route.fulfill({ contentType: 'text/html', body: openingDoc }));
+  await frame.goto(base);
+  await iframe.getByRole('button', { name: 'Auktionsmonitor', exact: true }).click();
+  // The same fixture lot starts with an explicitly displayed opening price.
+  await iframe.getByText('Startpreis beim Einstieg sichtbar', { exact: true }).waitFor();
+  await frame.evaluate(() => {
+    const widget = document.querySelector('widget');
+    widget.hidden = true;
+    setTimeout(() => { widget.hidden = false; }, 3300);
+  });
+  await iframe.getByText('Teilweise beobachtet', { exact: true }).waitFor();
+  assert.equal((await latest('50740001')).coverage, 'partial');
+
+  const germanSearch = 'https://suchen.mobile.de/fahrzeuge/search.html?cn=DE&dam=false&isSearchRequest=true&s=Car&vc=Car&ms=%3B%3B%3BTest+car';
+  await context.route(germanSearch, route => route.fulfill({
+    contentType: 'text/html; charset=utf-8', body: '<div data-testid="result-list"><a href="?id=1" data-testid="base-result-listing-1-link">4.000 €</a>' +
+      '<a href="?id=2" data-testid="base-result-listing-2-link">6.000 €</a></div>',
+  }));
+  await dealerPage.goto('https://hebrosauto.caria.bg/admin/tools/copart-auctions');
+  const status = await dealerPage.evaluate(() => new Promise(resolve => {
+    window.addEventListener('message', event => {
+      if (event.data?.type === 'caria-copart-status-result' && event.data.id === 'status-fixture') resolve(event.data);
+    });
+    window.postMessage({ type: 'caria-copart-status', id: 'status-fixture' }, location.origin);
+    setTimeout(() => resolve(null), 3000);
+  }));
+  assert.equal(status?.pending, 2);
+  assert(Number.isFinite(Date.parse(status?.startedAt)));
+  assert(Number.isFinite(Date.parse(status?.syncedAt)));
+  const market = await dealerPage.evaluate(search => new Promise(resolve => {
+    const id = 'fixture';
+    window.addEventListener('message', event => {
+      if (event.data?.type === 'caria-copart-market-result' && event.data.id === id) resolve(event.data);
+    });
+    window.postMessage({ type: 'caria-copart-market-search', id, search }, location.origin);
+    setTimeout(() => resolve(null), 15000);
+  }), germanSearch);
+  assert.deepEqual(market, { type: 'caria-copart-market-result', id: 'fixture', status: 'read',
+    sample: { count: 2, medianCents: 500000, p25Cents: 450000, p75Cents: 550000 } });
+  assert.equal(context.pages().some(tab => tab.url() === germanSearch), false);
   console.log('Copart extension browser fixture passed');
 } finally {
   await context?.close();

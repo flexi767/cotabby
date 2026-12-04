@@ -1,3 +1,5 @@
+importScripts('german-market.js');
+
 const dealer = 'https://hebrosauto.caria.bg';
 const route = '/admin/tools/copart-observations';
 const queued = 'copart:';
@@ -51,7 +53,10 @@ async function flush() {
     if (!records.length) return;
     let rejected = false;
     // New revisions have different keys and may arrive while a batch is saving.
-    const acknowledge = batch => chrome.storage.local.remove(batch.flatMap(record => keys.get(record.id)));
+    const acknowledge = async batch => {
+      await chrome.storage.local.set({ copartLastSyncAt: new Date().toISOString() });
+      await chrome.storage.local.remove(batch.flatMap(record => keys.get(record.id)));
+    };
     for (let index = 0; index < records.length; index += 8) {
       const batch = records.slice(index, index + 8);
       const status = await sendInDealerTab(batch);

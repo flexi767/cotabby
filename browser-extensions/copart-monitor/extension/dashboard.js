@@ -7,14 +7,20 @@
   const clock = new Intl.DateTimeFormat('de-DE', { timeStyle: 'medium' });
   const price = cents => cents == null ? '—' : currency.format(cents / 100);
   const at = instant => instant ? ' um ' + clock.format(new Date(instant)) : '';
+  const monitorStartedAt = new Date().toISOString();
   const lanes = new Map();
+  const minimumGapMs = 3000;
   let visibleLanes = new Set();
   const pending = new Map();
+  const storedKeys = new Map();
   let recentlyClosed;
   let writing = false;
   let scheduled = false;
   let lastRender = '';
   let syncState = 'Caria-Synchronisierung wartet';
+  let syncedAt;
+  let queuedLots = 0;
+  let queueTimer;
 
   const host = document.createElement('div');
   host.id = hostId;
@@ -44,7 +50,9 @@
       <h2 id="heading">Auktionsmonitor</h2>
       <p id="empty">Keine laufenden Lose in geöffneten Auktionsfenstern.</p>
       <ul id="lots" aria-label="Beobachtete Lose"></ul>
+      <p id="coverage"></p>
       <p id="sync" role="status"></p>
+      <a href="https://hebrosauto.caria.bg/admin/tools/copart-auctions" target="_blank" rel="noopener noreferrer">Beobachtete Lose in Caria</a>
     </section>
     <button id="toggle" type="button" aria-expanded="false" aria-controls="panel">Auktionsmonitor</button>
   `;
@@ -55,7 +63,11 @@
   const toggle = get('toggle');
 
   function render() {
-    if (get('sync').textContent !== syncState) get('sync').textContent = syncState;
+    const sync = syncState + ' · ' + queuedLots + ' ausstehende Lose';
+    if (get('sync').textContent !== sync) get('sync').textContent = sync;
+    const coverage = 'Monitor gestartet' + at(monitorStartedAt) + ' · ' +
+      (syncedAt ? 'Zuletzt synchronisiert' + at(syncedAt) : 'Noch nicht synchronisiert');
+    if (get('coverage').textContent !== coverage) get('coverage').textContent = coverage;
     if (panel.hidden) return;
     const shown = [...visibleLanes].map(lane => lanes.get(lane).record)
       .filter(record => record !== recentlyClosed);
@@ -84,6 +96,10 @@
       row.append(heading, counts);
       if (timing.textContent) row.append(timing);
       row.append(status);
+      const coverage = document.createElement('span');
+      coverage.textContent = record.coverage === 'partial' ? 'Teilweise beobachtet'
+        : record.coverage === 'opening' ? 'Startpreis beim Einstieg sichtbar' : 'Beobachtungsumfang unbekannt';
+      row.append(coverage);
       if (lastBidder || lastReserveChange) {
         const detail = document.createElement('span');
         detail.textContent = [lastBidder, lastReserveChange && 'Kein Mindestpreis bei ' + price(lastReserveChange.priceCents)]
@@ -105,8 +121,17 @@
     writing = true;
     const batch = [...pending.values()];
     try {
-      await chrome.storage.local.set(Object.fromEntries(batch.map(record =>
-        ['copart:' + record.id + ':' + record.revision, record])));
+      const latest = batch.map(record => ['copart:' + record.id + ':' + record.revision, record]);
+      await chrome.storage.local.set(Object.fromEntries(latest));
+      const superseded = [];
+      for (const [key, record] of latest) {
+        const previous = storedKeys.get(record.id);
+        if (previous) superseded.push(previous);
+        if (!record.closedAt) storedKeys.set(record.id, key);
+        else storedKeys.delete(record.id);
+      }
+      // The confirmed write of the newest revision always precedes cleanup.
+      if (superseded.length) await chrome.storage.local.remove(superseded).catch(() => {});
       for (const record of batch) {
         if (pending.get(record.id)?.revision === record.revision) pending.delete(record.id);
       }
@@ -120,9 +145,18 @@
   }
 
   function sample() {
-    const now = new Date().toISOString();
+    const timestamp = Date.now();
+    const now = new Date(timestamp).toISOString();
     const lots = readLiveLots(document);
     visibleLanes = new Set(lots.map(lot => lot.lane));
+    for (const [id, lane] of lanes) {
+      if (!visibleLanes.has(id)) lane.absentSince ??= timestamp;
+      if (!lane.record.closedAt && lane.absentSince !== undefined && timestamp - lane.absentSince >= minimumGapMs &&
+          lane.record.coverage !== 'partial') {
+        lane.record.coverage = 'partial';
+        queue(lane.record, now);
+      }
+    }
     for (const lot of lots) {
       let lane = lanes.get(lot.lane);
       if (lane?.record.lot !== lot.number) {
@@ -136,6 +170,7 @@
         lane = { record: newRecord(lot, now) };
         lanes.set(lot.lane, lane);
       }
+      lane.absentSince = undefined;
       if (observe(lane.record, lot, now) || lane.record.revision === 0) queue(lane.record, now);
     }
     if (lanes.size && lots.length === 0 &&
@@ -160,15 +195,29 @@
     render();
   });
 
+  function refreshSyncState() {
+    clearTimeout(queueTimer);
+    queueTimer = setTimeout(async () => {
+      try {
+        const values = await chrome.storage.local.get(null);
+        syncState = values.copartSyncState ?? syncState;
+        syncedAt = values.copartLastSyncAt;
+        queuedLots = new Set(Object.entries(values)
+          .filter(([key]) => key.startsWith('copart:')).map(([, record]) => record.lot)).size;
+        render();
+      } catch {
+        syncState = 'Opera-Speicher nicht verfügbar';
+        render();
+      }
+    }, 150);
+  }
+
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !changes.copartSyncState) return;
-    syncState = changes.copartSyncState.newValue ?? syncState;
-    render();
+    if (area === 'local' && Object.keys(changes).some(key =>
+      key === 'copartSyncState' || key === 'copartLastSyncAt' || key.startsWith('copart:'))) refreshSyncState();
   });
-  chrome.storage.local.get('copartSyncState').then(values => {
-    syncState = values.copartSyncState ?? syncState;
-    render();
-  }).catch(() => {});
+  refreshSyncState();
+  chrome.storage.local.set({ copartMonitorStartedAt: monitorStartedAt }).catch(() => {});
 
   // Keep the site in control of joining lanes and bidding. All auction activity
   // is read from the DOM the tab already receives, including in the background.
@@ -183,5 +232,6 @@
     childList: true, subtree: true, characterData: true, attributes: true,
     attributeFilter: ['class', 'hidden', 'style'],
   });
+  setInterval(sample, minimumGapMs);
   sample();
 })();

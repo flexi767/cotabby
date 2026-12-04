@@ -26,3 +26,15 @@ bun install
 bun run browser:install
 bun run test
 ```
+
+The monitor shows when it started, the time of the last confirmed Caria sync,
+and the number of distinct lots still queued. A lot is marked partial if bids
+were already visible at the first observation or its lane stopped being visible
+for at least three seconds. Seeing the opening price does not establish that
+every bid was captured.
+
+Open Tools → Watched auctions → Copart in the Hebros Auto admin to browse
+captured lots. The market comparison reads the public mobile.de search in an
+inactive Opera tab that closes after sampling. If the results cannot be read,
+use the market link or enter the expected resale price manually. Mobile.bg
+uses Caria's existing crawl transport.
