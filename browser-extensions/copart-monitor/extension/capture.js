@@ -112,17 +112,15 @@
       const existing = record.bids.find(bid => bid.cents === cents);
       if (!existing) {
         record.bids.push({ cents, bidder, firstSeenAt: now });
+        set('firstBidAt', record.firstBidAt ?? now);
+        set('lastBidAt', now);
         changed = true;
       } else if (bidder && (!existing.bidder || (existing.bidder.endsWith('...') && !bidder.endsWith('...')))) {
         existing.bidder = bidder;
         changed = true;
       }
     }
-    if (changed) {
-      record.bids.sort((a, b) => a.cents - b.cents);
-      set('firstBidAt', record.bids[0]?.firstSeenAt ?? null);
-      set('lastBidAt', record.bids.at(-1)?.firstSeenAt ?? null);
-    }
+    if (changed) record.bids.sort((a, b) => a.cents - b.cents);
     if (lot.outcomeLabel) {
       set('outcomeLabel', lot.outcomeLabel);
       if (!record.closedAt) {

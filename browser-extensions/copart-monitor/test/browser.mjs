@@ -48,6 +48,22 @@ try {
   assert.match(await iframe.getByRole('listitem').innerText(), /2 beobachtete Gebote/);
   const frame = page.frames().find(frame => frame.url() === base);
   assert(frame);
+  const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
+  const latest = lot => worker.evaluate(async number =>
+    Object.values(await chrome.storage.local.get(null)).filter(row => row?.lot === number)
+      .sort((a, b) => b.revision - a.revision)[0], lot);
+  const first = await latest('50740001');
+  await frame.evaluate(() => {
+    const history = document.querySelector('.previousBidsDetails');
+    const older = history.cloneNode(true);
+    older.innerHTML = '<div class="prevBidStateName">Belgien</div><div class="prevBidStateName">€1.000</div>';
+    history.after(older);
+  });
+  await iframe.getByText(/3 beobachtete Gebote/).waitFor();
+  const backfilled = await latest('50740001');
+  assert.equal(backfilled.firstBidAt, first.firstBidAt);
+  assert(backfilled.lastBidAt > first.lastBidAt);
+  assert.equal(backfilled.lastBidAt, backfilled.bids[0].firstSeenAt);
   const dealerPage = await context.newPage();
   await dealerPage.goto('https://hebrosauto.caria.bg/admin/tools/copart-observations');
   await frame.evaluate(() => {
@@ -68,14 +84,12 @@ try {
   await frame.evaluate(() => { document.querySelector('svg text:last-child').textContent = 'Verkauft';
     document.querySelector('svg text:nth-child(2)').textContent = ''; });
   await iframe.getByText(/zzgl\. MwSt\..*Verkauft/).waitFor();
-  const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
-  const stored = await worker.evaluate(async () => Object.values(await chrome.storage.local.get(null))
-    .filter(row => row?.lot === '50740001').sort((a, b) => b.revision - a.revision)[0]);
+  const stored = await latest('50740001');
   assert.equal(stored.vat, true);
   assert.equal(stored.outcomeLabel, 'Verkauft');
   assert.equal(stored.reserveChanges[1].priceCents, 130000);
   assert.deepEqual(stored.bids.map(bid => [bid.cents, bid.bidder]),
-    [[110000, 'Polen'], [120000, 'Tschechien'], [130000, 'Deutschland']]);
+    [[100000, 'Belgien'], [110000, 'Polen'], [120000, 'Tschechien'], [130000, 'Deutschland']]);
   assert(stored.lastBidAt > stored.firstBidAt);
   assert(stored.closedAt >= stored.lastBidAt);
   assert.equal(await frame.evaluate(() => window.bidEvents), 0);
@@ -87,6 +101,22 @@ try {
   assert.deepEqual(sent.at(-1), [stored]);
   assert.equal(await worker.evaluate(async () =>
     Object.keys(await chrome.storage.local.get(null)).filter(key => key.startsWith('copart:')).length), 0);
+  await frame.evaluate(() => {
+    document.querySelector('lot-header a').href = 'https://copart.de/lot/50740002';
+    document.querySelector('.reserve').textContent = 'Unter Vorbehalt';
+    document.querySelector('svg text:nth-child(2)').textContent = 'Bieten!';
+    document.querySelector('svg text:last-child').textContent = 'Deutschland';
+  });
+  await iframe.getByText(/Los 50740002/).waitFor();
+  await frame.evaluate(() => {
+    document.querySelector('widget').outerHTML = '<table><tr><td><div>Keine Live Auktionen</div></td></tr></table>';
+  });
+  await iframe.getByText(/Los beendet · Ergebnis unbekannt/).waitFor();
+  const closed = await latest('50740002');
+  assert.equal(closed.closingReserve, 'conditional');
+  assert.equal(closed.closingBidCents, 130000);
+  assert.equal(closed.outcomeLabel, null);
+  assert(closed.closedAt >= closed.lastBidAt);
   console.log('Copart extension browser fixture passed');
 } finally {
   await context?.close();

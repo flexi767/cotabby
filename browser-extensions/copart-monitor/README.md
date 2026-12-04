@@ -7,11 +7,13 @@ lot that advanced while the dashboard was open. Opera records the visible
 bid history in the background while that dashboard frame is running.
 
 The capture uses Copart's displayed amounts, bidder labels, VAT flag and
-reserve labels. Bid counts and first/last bid timestamps are based on what
-Opera saw. Copart can limit or abbreviate this information, especially when
-Opera joins an auction in progress. A reserve change records the displayed
-price when available. The last observed bid and Copart's explicit sale result
-are saved separately. The extension has no bid controls.
+reserve labels. Bid counts are based on the visible history. The first and last
+bid timestamps mark when Opera first and most recently added a bid to a lot's
+record. Each bid also has its own first-observed timestamp. Copart can limit or
+abbreviate this information, especially when Opera joins a live auction. A
+reserve change records the displayed price when available. The last observed
+bid and Copart's explicit sale result are saved separately. The extension has
+no bid controls.
 
 The Opera profile queues records locally and synchronizes them to the
 signed-in Hebros Auto Caria dealer. Use a Caria owner or manager session at

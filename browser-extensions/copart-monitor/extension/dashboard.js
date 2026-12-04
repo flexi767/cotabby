@@ -70,15 +70,20 @@
       heading.textContent = ['Los ' + record.lot, record.title].filter(Boolean).join(' · ');
       const counts = document.createElement('span');
       counts.textContent = record.bids.length + ' beobachtete Gebote · Erstes ' +
-        price(record.bids[0]?.cents) + at(record.firstBidAt) + ' · Letztes ' +
-        price(record.bids.at(-1)?.cents) + at(record.lastBidAt);
+        price(record.bids[0]?.cents) + ' · Letztes ' + price(record.bids.at(-1)?.cents);
+      const timing = document.createElement('span');
+      timing.textContent = record.firstBidAt
+        ? 'Erste Erfassung' + at(record.firstBidAt) + ' · Letzte Erfassung' + at(record.lastBidAt)
+        : '';
       const status = document.createElement('span');
       const vat = record.vat === null ? 'MwSt.-Status unbekannt' : record.vat ? 'zzgl. MwSt.' : 'nicht zzgl. MwSt.';
       status.textContent = [vat, record.reserveLabel, record.outcomeLabel ||
-        (record.closedAt ? 'Auktion weiter · Ergebnis unbekannt' : 'Live')].filter(Boolean).join(' · ');
+        (record.closedAt ? 'Los beendet · Ergebnis unbekannt' : 'Live')].filter(Boolean).join(' · ');
       const lastBidder = record.bids.at(-1)?.bidder;
       const lastReserveChange = record.reserveChanges.findLast(change => change.from && change.to === 'no_reserve');
-      row.append(heading, counts, status);
+      row.append(heading, counts);
+      if (timing.textContent) row.append(timing);
+      row.append(status);
       if (lastBidder || lastReserveChange) {
         const detail = document.createElement('span');
         detail.textContent = [lastBidder, lastReserveChange && 'Kein Mindestpreis bei ' + price(lastReserveChange.priceCents)]
@@ -132,6 +137,18 @@
         lanes.set(lot.lane, lane);
       }
       if (observe(lane.record, lot, now) || lane.record.revision === 0) queue(lane.record, now);
+    }
+    if (lanes.size && lots.length === 0 &&
+        [...document.querySelectorAll('td > div')].some(node =>
+          node.textContent.trim() === 'Keine Live Auktionen' && node.getClientRects().length)) {
+      for (const { record } of lanes.values()) {
+        if (!record.closedAt) {
+          closeRecord(record, now);
+          queue(record, now);
+        }
+        recentlyClosed = record;
+      }
+      lanes.clear();
     }
     void write();
     render();
