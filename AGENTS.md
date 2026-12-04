@@ -57,8 +57,9 @@ When adding a `struct`, `class`, `enum`, actor, or protocol, explain:
 - `CotabbyTests/`: unit and microbench tests that mirror the production subsystem map. Prefer
   testing pure `Support/` and `Models/` logic when possible.
 - `CotabbyInference`: the llama.cpp wrapper, consumed as a SwiftPM package
-  (`github.com/FuJacob/cotabbyinference`). The build workspace pins a revision and applies
-  `patches/cotabbyinference-upstream-pending.patch` until those APIs are accepted upstream.
+  (`github.com/flexi767/cotabbyinference`, a fork of `FuJacob/cotabbyinference`) pinned to an exact
+  revision in `project.yml`. `scripts/prepare_cotabby_workspace.sh` checks out that same revision and
+  must be bumped with it. Native changes are commits on that fork; Cotabby carries no local patch.
 
 Within a subsystem, child folders describe stable responsibilities rather than Swift namespaces.
 Examples include `Services/Runtime/{AppleIntelligence,Llama,OpenAICompatible}` and
@@ -138,11 +139,14 @@ resolver and held as the host's marked text, never treated as a user selection) 
 bounds query with a zero rect (the caret comes from its pixels, `PixelCaretLocator`); Mail's compose
 header rows are `AXTextField`s with identifiers `Mail.toField`, `Mail.ccField`, `Mail.subjectField`
 where Tab moves to the next field, so they are blocked (`MailHeaderFieldDetector`), and the body is
-an `AXWebArea` described "message body". A Chromium or Electron host reports its font size in CSS
+an `AXWebArea` described "message body". Chromium composers report `AXPlaceholderValue` only while
+empty (the Claude desktop composer's "Type / for commands." disappears a poll or two after the first
+character and comes back when the field is cleared), so `FocusedInputPollingSignature` treats a
+disappearing placeholder as no evidence and only a different shown placeholder as navigation. A Chromium or Electron host reports its font size in CSS
 pixels and nothing of its zoom (the Claude desktop composer reports 14 and paints 15.4 at 110%),
 and a contenteditable answers no width query: the ghost's size there follows the advance measured
-from the caret's own movement (`CaretAdvanceSampler`), and the faces such a host bundles in its
-own `Contents/Resources` are registered for the pixel match (`HostBundledFontRegistry`).
+from the caret's own movement (`CaretAdvanceSampler`), and the faces an allowlisted, signature-checked
+host bundles in its own `Contents/Resources` are registered for the pixel match (`HostBundledFontRegistry`).
 
 ## Visual Context And OCR
 
@@ -154,11 +158,20 @@ Visual context currently flows through:
 - `ScreenTextExtractor`: Vision OCR extraction, carrying per-line recognition confidence.
 - `OCRTextHygiene`: pure cleanup of raw OCR (drops low-confidence lines and chrome noise). There is
   no model summarization step; a base model conditions fine on cleaned raw context.
+- `FocusedFieldScreenRegion`: the focused field's own frame inside the capture. OCR lines inside it
+  are dropped (the field's text is already the caret prefix) and its pixels are left out of the OCR
+  cache's pixel hash, so a refresh whose only change is the user's typing reuses the previous OCR
+  and yields an identical excerpt instead of a "screen context changed" reset. When Accessibility
+  may have cut the field's text to its window around the caret (a long document), or could not read
+  the text after the caret, only the caret's line band is excluded.
+- `VisualContextExcerptStability`: OCR reads an unchanged screen differently on every refresh
+  (truncation flicker, spinner digits, split lines, timers). A refresh that differs only that much
+  keeps the excerpt in use byte-identical; a new message or another conversation still replaces it.
 - `VisualContextModels`: configuration, status, and excerpt values.
 
 Do not put raw screenshots, unbounded OCR dumps, or noisy AX tree text directly into prompts.
 Normalize, bound, and mark unavailable states explicitly. Screen Recording permission is separate
-from Accessibility and Input Monitoring.
+from Accessibility.
 
 ## Runtime And Prompting
 
@@ -256,8 +269,11 @@ Console.app stream.
 - `~/Library/Logs/Cotabby/llm-io.jsonl` — full LLM prompts and completions, one record per
   generation. Shares `request_id` with the main log so a single suggestion can be joined across
   files.
-- `~/Desktop/cotabby-ax-dump.txt` — most recent Chrome AX tree snapshot. Overwritten on each
-  Chrome focus change (debounced by focused-element identity).
+- `~/Library/Logs/Cotabby/captures/cotabby-ax-dump.txt` — most recent Chromium AX tree snapshot.
+  Overwritten on each focus change (debounced by focused-element identity). It holds page text, so
+  it is written only when `-cotabby-capture-artifacts` is passed too.
+- `~/Library/Logs/Cotabby/captures/screenshots/` — visual-context capture and OCR pairs, behind the
+  same second argument.
 - Rotated previous logs: `*.jsonl.1` (one-step rotation when a file exceeds 10 MB).
 - `~/Library/Logs/<app>/strips/` — every calibration strip the overlay captured, as PNG plus a JSON
   sidecar (caret column, size, line text), written only while
@@ -296,7 +312,7 @@ jq 'select(.category == "runtime")' ~/Library/Logs/Cotabby/cotabby.jsonl
   acceptance
 - Model won't load / decode fails → `runtime` + `models`
 - Permission dialog loop → `app` (permission state transitions)
-- Chrome-specific weirdness → start with `~/Desktop/cotabby-ax-dump.txt`, then `focus`
+- Chrome-specific weirdness → start with the AX dump (`captures/cotabby-ax-dump.txt`), then `focus`
 - Wrong backend chosen → `suggestion` router selection log (`engine`, `fallback_engine`)
 
 **Console.app fallback** (when `-cotabby-debug` wasn't set):
@@ -312,8 +328,10 @@ symptom → category map. Do not ask the user to re-explain symptoms before chec
 ## Builds And Validation
 
 Build, run, and test with Xcode as documented in
-[`CONTRIBUTING.md`](CONTRIBUTING.md). Prepare the pinned inference workspace with
-`scripts/prepare_cotabby_workspace.sh` first. Local launches use the developer's own signing
+[`CONTRIBUTING.md`](CONTRIBUTING.md). Prepare the pinned dependency workspace with
+`scripts/prepare_cotabby_workspace.sh` first; it pins every package exactly, as CI and releases do.
+A plain `-project Cotabby.xcodeproj` build also compiles, but resolves non-native packages from a
+local, unpinned `Package.resolved`. Local launches use the developer's own signing
 team configured through `scripts/dev-setup.sh` and the isolated `Cotabby Dev` scheme; production
 uses `Cotabby`, its upstream bundle identity, and Sparkle updates. Shared CI uses unsigned compile checks and
 app-hosted tests.
@@ -324,10 +342,10 @@ it after validation. Verify cleanup before reporting completion.
 Never move DerivedData to `~/Library/Developer/Xcode/DerivedData/Cotabby-*`.
 
 ```bash
-xcodebuild -project Cotabby.xcodeproj -scheme Cotabby -destination 'platform=macOS' build \
-  -derivedDataPath build/DerivedData
-xcodebuild -project Cotabby.xcodeproj -scheme Cotabby -destination 'platform=macOS' build-for-testing \
-  -derivedDataPath build/DerivedData
+xcodebuild -workspace build/cotabby-dependencies/Cotabby.xcworkspace -scheme Cotabby \
+  -destination 'platform=macOS' build -derivedDataPath build/DerivedData
+xcodebuild -workspace build/cotabby-dependencies/Cotabby.xcworkspace -scheme Cotabby \
+  -destination 'platform=macOS' build-for-testing -derivedDataPath build/DerivedData
 ```
 
 Always pass `-derivedDataPath build/DerivedData` so the output lands in the repo-scoped `build/`

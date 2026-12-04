@@ -113,11 +113,11 @@ final class FocusSnapshotResolverSelectionTests: XCTestCase {
             primaryRect: primaryRect,
             primaryQuality: .exact,
             primaryObservedCharWidth: nil,
-            primarySourceDetail: "marker-run",
+            primarySourceDetail: .textMarker,
             deepResult: nil
         ))
 
-        XCTAssertEqual(selected.source, "exact primary (marker-run)")
+        XCTAssertEqual(selected.source, "exact primary (text-marker)")
         XCTAssertEqual(selected.quality, .exact)
     }
 
@@ -139,11 +139,11 @@ final class FocusSnapshotResolverSelectionTests: XCTestCase {
     // MARK: - Line-content-edge paragraph key
 
     /// Builds the paragraph from the same before-caret window `nativeTextWindow` produces: at most
-    /// `focusedTextContextWindowUTF16` units ending at the caret. Text after the caret never affects
+    /// `FocusedInputSnapshot.textWindowUTF16` units ending at the caret. Text after the caret never affects
     /// the result, so it is omitted.
     private func paragraph(document: String, caret: Int) -> FocusSnapshotResolver.LineEdgeParagraph {
         let doc = document as NSString
-        let before = min(caret, FocusSnapshotResolver.focusedTextContextWindowUTF16)
+        let before = min(caret, FocusedInputSnapshot.textWindowUTF16)
         let window = doc.substring(with: NSRange(location: caret - before, length: before))
         return FocusSnapshotResolver.lineContentEdgesParagraph(
             windowText: window,
@@ -156,7 +156,7 @@ final class FocusSnapshotResolverSelectionTests: XCTestCase {
         paragraph(document: document, caret: caret).key
     }
 
-    private let window = FocusSnapshotResolver.focusedTextContextWindowUTF16
+    private let window = FocusedInputSnapshot.textWindowUTF16
 
     func testParagraphKeyUsesVisibleParagraphStartInDocumentCoordinates() {
         // The window [3904, 8000) contains the newline at 6000, so the paragraph starts at 6001 in
@@ -362,26 +362,31 @@ final class CaretMeasuresGlyphsTests: XCTestCase {
         let rect = CGRect(x: 10, y: 20, width: 2, height: 16)
         let primary = try XCTUnwrap(CaretGeometrySelector.select(
             primaryRect: rect, primaryQuality: .derived, primaryObservedCharWidth: nil,
-            primarySourceDetail: "runs-aligned", deepResult: nil
+            primarySourceDetail: .runsAligned, deepResult: nil
         ))
-        XCTAssertEqual(primary.sourceDetail, "runs-aligned")
+        XCTAssertEqual(primary.sourceDetail, .runsAligned)
         let deep = try XCTUnwrap(CaretGeometrySelector.select(
             primaryRect: rect, primaryQuality: .estimated, primaryObservedCharWidth: nil,
-            primarySourceDetail: "wrapped-run",
-            deepResult: CaretGeometryResult(rect: rect, quality: .exact, sourceDetail: "previous-character")
+            primarySourceDetail: .wrappedRun,
+            deepResult: CaretGeometryResult(rect: rect, quality: .exact, sourceDetail: .previousCharacter)
         ))
-        XCTAssertEqual(deep.sourceDetail, "previous-character", "the deep result's own detail, not the primary's")
+        XCTAssertEqual(deep.sourceDetail, .previousCharacter, "the deep result's own detail, not the primary's")
     }
 
     /// Measured 2026-09-10 in Obsidian: a sample made of carets placed by their share of a run's
     /// characters read 1% wide and sized the ghost at 16.13 for the host's 16.
     func testOnlyMeasuredGlyphPositionsMakeWidthSamples() {
-        XCTAssertTrue(FocusSnapshotResolver.caretMeasuresGlyphs(quality: .exact, sourceDetail: "previous-character"))
+        XCTAssertTrue(FocusSnapshotResolver.caretMeasuresGlyphs(quality: .exact, sourceDetail: .previousCharacter))
         XCTAssertTrue(FocusSnapshotResolver.caretMeasuresGlyphs(quality: .exact, sourceDetail: nil))
-        XCTAssertTrue(FocusSnapshotResolver.caretMeasuresGlyphs(quality: .derived, sourceDetail: "wrapped-run-character-bounds"))
+        XCTAssertTrue(FocusSnapshotResolver.caretMeasuresGlyphs(quality: .derived, sourceDetail: .wrappedRunCharacterBounds))
         XCTAssertTrue(FocusSnapshotResolver.caretMeasuresGlyphs(quality: .derived, sourceDetail: nil))
-        for proportional in ["runs-aligned", "runs-partial", "runs-legacy"] {
-            XCTAssertFalse(FocusSnapshotResolver.caretMeasuresGlyphs(quality: .derived, sourceDetail: proportional), proportional)
+        // An exact caret is a measured position whatever placed it.
+        XCTAssertTrue(FocusSnapshotResolver.caretMeasuresGlyphs(quality: .exact, sourceDetail: .runsAligned))
+        for proportional in CaretSourceDetail.allCases where proportional.isRunProportional {
+            XCTAssertFalse(
+                FocusSnapshotResolver.caretMeasuresGlyphs(quality: .derived, sourceDetail: proportional),
+                proportional.rawValue
+            )
         }
         XCTAssertFalse(FocusSnapshotResolver.caretMeasuresGlyphs(quality: .estimated, sourceDetail: nil))
     }

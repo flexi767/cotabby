@@ -20,7 +20,6 @@ struct PreparedLlamaRuntime: Sendable {
     let batchSize: Int
     let threadCount: Int
     let gpuLayerCount: Int
-    let backendName: String
 }
 
 nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
@@ -29,36 +28,36 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
     private var cachedGGUFMetadata: (url: URL, values: [String: String])?
 
     private let autocompleteLock = NSLock()
-    private var autocompleteSequenceID: Int32 = -1
-    /// Describes the last successfully decoded prompt, not the current end of native KV. Sampling
-    /// may leave a generated tail after this prefix; obtainAutocompleteSequence must restore the
-    /// validated shared prefix before decoding any new request, including a cancelled sequence.
-    private var autocompletePromptBytes: [UInt8] = []
-    private var autocompletePromptTokens: [Int32] = []
-    private var autocompleteSamplingFingerprint: SamplingFingerprint?
+    /// The one native sequence kept between requests, with the description of what it holds.
+    /// Nil whenever no native sequence exists, so a description can never outlive its sequence.
+    /// Guarded by `autocompleteLock`.
+    private var cachedSequence: CachedSequence?
+    /// Prompt tokens the most recent generate/prefill kept from native KV instead of decoding
+    /// (0 after a fresh build). Integration tests read it to prove reuse actually happened;
+    /// equal outputs alone cannot distinguish a reused cache from a silent rebuild.
+    private(set) var lastReusedPromptTokens = 0
 
     /// The sequence the in-flight autocomplete operation is decoding into, published for
     /// `abortInFlightGeneration` to target from the canceller's thread. Guarded by its own lock
     /// because the abort fires while `autocompleteLock` is held by the very work being aborted.
     private let abortTargetLock = NSLock()
-    private var abortTargetSequenceID: Int32 = -1
-    private var abortTargetOperationID: UUID?
-    private var currentOperationID: UUID?
+    private var abortTarget: AbortTarget?
 
     /// A restoration miss describes one checkpoint/prefix, not a model family's permanent
     /// capability. Log the first miss prominently and keep trying later compatible prompts.
     private var loggedTrimRejectionForCurrentModel = false
 
-    /// Coordinates model lifecycle with in-flight generation. `generate()` increments the active
-    /// count on entry and decrements on exit. `shutdown()` sets the
-    /// shutting-down flag and blocks until all active operations finish before unloading.
+    /// Coordinates model lifecycle with in-flight work. `withActiveOperation` counts each generate
+    /// or prefill in and out; `shutdown()` sets the shutting-down flag and blocks until the count
+    /// drains before unloading.
     private let lifecycleCondition = NSCondition()
     private var activeOperationCount = 0
     private var isShuttingDown = false
 
     // MARK: - Model lifecycle
 
-    /// Loads the requested model once and records the runtime characteristics needed for diagnostics.
+    /// Loads the requested model once and records the characteristics prompt budgeting and the
+    /// load log lines need.
     func prepare(
         resolvedRuntime: ResolvedLlamaRuntime,
         configuration: LlamaRuntimeConfiguration
@@ -106,8 +105,7 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
             contextWindowTokens: Int(engine.getContextWindowTokens()),
             batchSize: Int(engine.getBatchSize()),
             threadCount: Int(engine.getThreadCount()),
-            gpuLayerCount: Int(engine.getGPULayerCount()),
-            backendName: "CotabbyInferenceEngine (llama.cpp in-process)"
+            gpuLayerCount: Int(engine.getGPULayerCount())
         )
         self.preparedRuntime = result
         loggedTrimRejectionForCurrentModel = false
@@ -119,7 +117,7 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
                 "batch_size": .stringConvertible(result.batchSize),
                 "threads": .stringConvertible(result.threadCount),
                 "gpu_layers": .stringConvertible(result.gpuLayerCount),
-                "backend": .string(result.backendName)
+                "backend": .string("CotabbyInferenceEngine (llama.cpp in-process)")
             ]
         )
         return result
@@ -133,57 +131,36 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
     /// calling (detached) thread, so the UI can render ghost text before the decode finishes.
     func generate(
         prompt: String,
-        cachedPrefixBytes: Int? = nil,
         options: LlamaGenerationOptions,
         operationID: UUID = UUID(),
         onPartialRawText: ((String) -> Void)? = nil
     ) throws -> LlamaGenerationOutput {
-        lifecycleCondition.lock()
-        guard !isShuttingDown else {
-            lifecycleCondition.unlock()
-            throw LlamaRuntimeError.unavailable("The runtime is shutting down.")
+        try withActiveOperation {
+            // Tokenization reads native vocabulary; lifecycle ownership must begin before that
+            // read so shutdown cannot free the model while this request waits for the cache lock.
+            let preparation = try preparedPrompt(prompt: prompt, options: options, kind: "generate")
+            // Registered before `obtainAutocompleteSequence` because that call publishes the abort
+            // target ahead of its prompt decode; every exit (including a cancelled prefill
+            // throwing) must clear it so a late abort can never flag a recycled sequence slot.
+            defer { clearAbortTarget() }
+
+            // Generated tokens stay in native memory after this call until the next request
+            // reveals the exact shared prefix to restore. Eagerly restoring this whole prompt
+            // would replay its tail now and a second time during reuse. The exit defer closes this
+            // operation's abort target; successful restoration in obtain rearms native
+            // cancellation before publishing the next operation's target.
+            let sequenceID = try obtainAutocompleteSequence(
+                preparation: preparation,
+                options: options,
+                operationID: operationID
+            )
+            return runEngineSampledDecode(
+                sequenceID: sequenceID,
+                options: options,
+                healingPrefix: preparation.healingPrefix,
+                onPartialRawText: onPartialRawText
+            )
         }
-        activeOperationCount += 1
-        lifecycleCondition.unlock()
-
-        defer {
-            lifecycleCondition.lock()
-            activeOperationCount -= 1
-            lifecycleCondition.broadcast()
-            lifecycleCondition.unlock()
-        }
-
-        autocompleteLock.lock()
-        defer { autocompleteLock.unlock() }
-        try Task.checkCancellation()
-        currentOperationID = operationID
-        defer { currentOperationID = nil }
-        // Tokenization reads native vocabulary; lifecycle ownership must begin before that read
-        // so shutdown cannot free the model while this request waits for the cache lock.
-        let preparation = try preparedPrompt(prompt: prompt, cachedPrefixBytes: cachedPrefixBytes, options: options, kind: "generate")
-        // Registered before `obtainAutocompleteSequence` because that call publishes the abort
-        // target ahead of its prompt decode; every exit (including a cancelled prefill throwing)
-        // must clear it so a late abort can never flag a recycled sequence slot.
-        defer { clearAbortTarget() }
-
-        let sequenceID = try obtainAutocompleteSequence(
-            preparation: preparation,
-            options: options
-        )
-        // Record only after the entire prompt decoded successfully. Leave generated tokens in
-        // native memory until the next request reveals the exact shared prefix to restore. Eagerly
-        // restoring this whole prompt would replay its tail now and a second time during reuse.
-        // The exit defer closes this operation's abort target; successful restoration in obtain
-        // rearms native cancellation before publishing the next operation's target.
-        autocompletePromptBytes = preparation.promptBytes
-        autocompletePromptTokens = preparation.promptTokens
-        autocompleteSamplingFingerprint = preparation.fingerprint
-        return runEngineSampledDecode(
-            sequenceID: sequenceID,
-            options: options,
-            healingPrefix: preparation.healingPrefix,
-            onPartialRawText: onPartialRawText
-        )
     }
 
     /// The loaded model's own chat template (from its GGUF) applied to `messages`, ending with the
@@ -262,10 +239,43 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
     /// prefill the first suggestion in every field pays the full cold prompt decode.
     func prefill(
         prompt: String,
-        cachedPrefixBytes: Int? = nil,
         options: LlamaGenerationOptions,
         operationID: UUID = UUID()
     ) throws {
+        try withActiveOperation {
+            let preparation = try preparedPrompt(prompt: prompt, options: options, kind: "prefill")
+            // Same exit guarantee as `generate`: see the comment there.
+            defer { clearAbortTarget() }
+
+            // A superseding generation cancels the warmup task before contending on the lock.
+            // The engine-level abort only reaches a decode that already published its target, so
+            // close the window where the cancel landed while this prefill was still tokenizing
+            // or queued.
+            guard !Task.isCancelled else {
+                throw CancellationError()
+            }
+
+            let sequenceID = try obtainAutocompleteSequence(
+                preparation: preparation,
+                options: options,
+                operationID: operationID
+            )
+
+            // The seed is sampled but not decoded; prefill already has prompt-only KV. Trimming
+            // clears pending sampling and cancellation without requiring recurrent rollback.
+            clearAbortTarget()
+            if !engine.trimKV(sequenceID, Int32(preparation.promptTokens.count)) {
+                discardAutocompleteSequence()
+                logTrimRejectionIfNeeded(reusableTokenCount: preparation.promptTokens.count)
+            }
+        }
+    }
+
+    /// Runs `body` as the one autocomplete operation in flight. Registering with the lifecycle
+    /// gate first keeps `shutdown()` from unloading the model underneath it, and holding
+    /// `autocompleteLock` for the whole body keeps the cached sequence from being mutated by a
+    /// concurrent request.
+    private func withActiveOperation<Value>(_ body: () throws -> Value) throws -> Value {
         lifecycleCondition.lock()
         guard !isShuttingDown else {
             lifecycleCondition.unlock()
@@ -284,35 +294,7 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
         autocompleteLock.lock()
         defer { autocompleteLock.unlock() }
         try Task.checkCancellation()
-        currentOperationID = operationID
-        defer { currentOperationID = nil }
-        let preparation = try preparedPrompt(prompt: prompt, cachedPrefixBytes: cachedPrefixBytes, options: options, kind: "prefill")
-        // Same exit guarantee as `generate`: see the comment there.
-        defer { clearAbortTarget() }
-
-        // A superseding generation cancels the warmup task before contending on the lock above.
-        // The engine-level abort only reaches a decode that already published its target, so close
-        // the window where the cancel landed while this prefill was still tokenizing or queued.
-        guard !Task.isCancelled else {
-            throw CancellationError()
-        }
-
-        let sequenceID = try obtainAutocompleteSequence(
-            preparation: preparation,
-            options: options
-        )
-
-        // The seed is sampled but not decoded; prefill already has prompt-only KV. Trimming
-        // clears pending sampling and cancellation without requiring recurrent rollback.
-        clearAbortTarget()
-        if engine.trimKV(sequenceID, Int32(preparation.promptTokens.count)) {
-            autocompletePromptBytes = preparation.promptBytes
-            autocompletePromptTokens = preparation.promptTokens
-            autocompleteSamplingFingerprint = preparation.fingerprint
-        } else {
-            discardAutocompleteSequence()
-            logTrimRejectionIfNeeded(reusableTokenCount: preparation.promptTokens.count)
-        }
+        return try body()
     }
 
     /// Stops an operation between prompt batches or sampled tokens. The currently submitted
@@ -322,16 +304,15 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
     func abortInFlightGeneration(operationID: UUID) {
         abortTargetLock.lock()
         defer { abortTargetLock.unlock() }
-        guard abortTargetOperationID == operationID, abortTargetSequenceID >= 0 else {
+        guard let abortTarget, abortTarget.operationID == operationID else {
             return
         }
-        engine.cancelSequence(abortTargetSequenceID)
+        engine.cancelSequence(abortTarget.sequenceID)
     }
 
-    private func setAbortTarget(_ sequenceID: Int32) {
+    private func setAbortTarget(_ sequenceID: Int32, operationID: UUID) {
         abortTargetLock.lock()
-        abortTargetSequenceID = sequenceID
-        abortTargetOperationID = currentOperationID
+        abortTarget = AbortTarget(sequenceID: sequenceID, operationID: operationID)
         // A cancellation can arrive during tokenization, before there is a native target. Close
         // that gap when publishing the target so stale work cannot enter an entire prompt decode.
         if Task.isCancelled { engine.cancelSequence(sequenceID) }
@@ -340,15 +321,13 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
 
     private func clearAbortTarget() {
         abortTargetLock.lock()
-        abortTargetSequenceID = -1
-        abortTargetOperationID = nil
+        abortTarget = nil
         abortTargetLock.unlock()
     }
 
     /// Shared tokenize/truncate/log front half of `generate` and `prefill`.
     private func preparedPrompt(
         prompt: String,
-        cachedPrefixBytes: Int?,
         options: LlamaGenerationOptions,
         kind: String
     ) throws -> PreparedPrompt {
@@ -370,8 +349,7 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
             metadata: [
                 "kind": .string(kind),
                 "prompt_tokens": .stringConvertible(allPromptTokens.count),
-                "max_tokens": .stringConvertible(options.maxPredictionTokens),
-                "cached_prefix_bytes": .string(cachedPrefixBytes.map(String.init) ?? "none")
+                "max_tokens": .stringConvertible(options.maxPredictionTokens)
             ]
         )
 
@@ -390,13 +368,13 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
         let healingPrefix = healing.replayBytes
         // A byte-fallback vocabulary can replay at most one token per prefix byte. Reserve a
         // separate bounded allowance so healing cannot consume the user's output-token budget.
+        // A front-truncated prompt shifts every token position, so its token prefix no longer
+        // matches the cached one and reuse simply finds nothing in common; no flag is needed.
         let maxPromptTokens = max(1, preparedRuntime.contextWindowTokens
             - options.maxPredictionTokens - healingPrefix.count)
-        let truncated = tokens.count > maxPromptTokens
         return PreparedPrompt(
             promptBytes: promptBytes,
             promptTokens: Array(tokens.suffix(maxPromptTokens)),
-            cachedPrefixBytes: truncated ? nil : cachedPrefixBytes,
             healingPrefix: healingPrefix,
             fingerprint: SamplingFingerprint(options: options)
         )
@@ -405,9 +383,25 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
     private struct PreparedPrompt {
         let promptBytes: [UInt8]
         let promptTokens: [Int32]
-        let cachedPrefixBytes: Int?
         let healingPrefix: [UInt8]
         let fingerprint: SamplingFingerprint
+    }
+
+    /// Describes the last successfully decoded prompt, not the current end of native KV. Sampling
+    /// may leave a generated tail after this prefix; `obtainAutocompleteSequence` must restore the
+    /// validated shared prefix before decoding any new request, including a cancelled sequence.
+    private struct CachedSequence {
+        let id: Int32
+        var promptBytes: [UInt8]
+        var promptTokens: [Int32]
+        var fingerprint: SamplingFingerprint
+    }
+
+    /// The sequence an in-flight operation is decoding into, paired with that operation's
+    /// identity so an abort meant for an earlier operation cannot flag its successor.
+    private struct AbortTarget {
+        let sequenceID: Int32
+        let operationID: UUID
     }
 
     // MARK: - Decoders
@@ -525,35 +519,27 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
         let averageLogprob: Double? = options.computesLogprob && tokensGenerated > 0
             ? sumLogprob / Double(tokensGenerated)
             : nil
-        if Self.shouldSuppress(sumLogprob: sumLogprob, tokensGenerated: tokensGenerated, options: options) {
-            let suppressed = LlamaGenerationOutput(
-                text: "",
-                averageLogprob: averageLogprob,
-                suppressedByLowConfidence: true
-            )
-            return suppressed
-        }
-        let output = LlamaGenerationOutput(
-            text: generatedText,
+        let suppressed = averageLogprob.map {
+            Self.shouldSuppress(averageLogprob: $0, tokensGenerated: tokensGenerated, floor: options.confidenceFloor)
+        } ?? false
+        return LlamaGenerationOutput(
+            text: suppressed ? "" : generatedText,
             averageLogprob: averageLogprob,
-            suppressedByLowConfidence: false
+            suppressedByLowConfidence: suppressed
         )
-        return output
     }
 
     /// Low-confidence gate for the sampled decoder: drop completions the model itself was unsure
     /// about. Disabled by default (confidenceFloor == -infinity). Suppressed output leaves the
     /// same retained native tail as visible output; the next request must restore its own prefix.
     private static func shouldSuppress(
-        sumLogprob: Double,
+        averageLogprob: Double,
         tokensGenerated: Int,
-        options: LlamaGenerationOptions
+        floor: Double
     ) -> Bool {
-        guard tokensGenerated > 0 else { return false }
-        let averageLogprob = sumLogprob / Double(tokensGenerated)
         let suppress = ConfidenceSuppressionPolicy.shouldSuppress(
             averageLogprob: averageLogprob,
-            floor: options.confidenceFloor
+            floor: floor
         )
         if suppress {
             CotabbyLogger.runtime.debug(
@@ -577,23 +563,29 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
         discardAutocompleteSequence()
     }
 
-    /// Called with autocompleteLock held. Clearing both native memory and its prompt description
-    /// together prevents failed restoration from masquerading as a reusable prefix on the next run.
+    /// Called with autocompleteLock held. The logged form of `destroyCachedSequence`, for the
+    /// paths where the cache is dropped on purpose rather than replaced by the next prompt.
     private func discardAutocompleteSequence() {
-        if autocompleteSequenceID >= 0 {
+        if let cachedSequence {
             CotabbyLogger.runtime.debug(
                 "Prompt cache reset",
-                metadata: ["sequence_id": .stringConvertible(autocompleteSequenceID)]
+                metadata: ["sequence_id": .stringConvertible(cachedSequence.id)]
             )
-            engine.destroySequence(autocompleteSequenceID)
         }
-        autocompleteSequenceID = -1
-        autocompletePromptBytes = []
-        autocompletePromptTokens = []
-        autocompleteSamplingFingerprint = nil
+        destroyCachedSequence()
     }
 
-    /// Waits for all in-flight `generate()` calls to finish, then frees all
+    /// Called with autocompleteLock held. Frees the native sequence and forgets its prompt
+    /// description in one step, so a failed restoration can never masquerade as a reusable prefix
+    /// on the next run.
+    private func destroyCachedSequence() {
+        if let cachedSequence {
+            engine.destroySequence(cachedSequence.id)
+        }
+        cachedSequence = nil
+    }
+
+    /// Waits for every in-flight generate or prefill to finish, then frees all
     /// sequences and the loaded model. Blocking is intentional: callers should dispatch this off
     /// the main thread via `Task.detached` when UI responsiveness matters.
     ///
@@ -638,100 +630,132 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
     /// retain generated tokens or a cancellation flag; restoration is mandatory before reuse,
     /// even when both prompt descriptions are identical. A missed checkpoint rebuilds cold.
     /// Must be called while holding `autocompleteLock`.
+    ///
+    /// Reuse is decided here from the token prefix alone. KV contents are a pure function of the
+    /// token sequence and its positions, so a shared token prefix is always safe to keep no matter
+    /// which field, frame, or request produced it. Callers therefore pass no reuse hint: any
+    /// caller-side notion of "same field" would only discard prefixes that are still valid, such
+    /// as after a cancelled request or when the field's frame grows while the user types.
     private func obtainAutocompleteSequence(
         preparation: PreparedPrompt,
-        options: LlamaGenerationOptions
+        options: LlamaGenerationOptions,
+        operationID: UUID
     ) throws -> Int32 {
         let promptTokens = preparation.promptTokens
-        let promptBytes = preparation.promptBytes
-        let fingerprint = preparation.fingerprint
-        let cachedPrefixBytes = preparation.cachedPrefixBytes
-        let healingPrefix = preparation.healingPrefix
-        if autocompleteSequenceID >= 0,
-           let cachedPrefixBytes, cachedPrefixBytes > 0,
-           autocompleteSamplingFingerprint == fingerprint {
-
-            let confirmedCommonBytes = min(
-                cachedPrefixBytes,
-                Self.commonPrefixCount(autocompletePromptBytes, promptBytes)
+        if adoptSamplingIfNeeded(preparation.fingerprint, options: options),
+           let cached = cachedSequence,
+           Self.commonPrefixCount(cached.promptBytes, preparation.promptBytes) > 0 {
+            let reusableTokenCount = Self.reusableTokenCount(
+                commonTokenPrefix: Self.commonPrefixCount(cached.promptTokens, promptTokens),
+                newPromptTokenCount: promptTokens.count
             )
 
-            if confirmedCommonBytes > 0 {
-                let commonTokenPrefix = Self.commonPrefixCount(autocompletePromptTokens, promptTokens)
-                let reusableTokenCount = Self.reusableTokenCount(
-                    commonTokenPrefix: commonTokenPrefix,
-                    newPromptTokenCount: promptTokens.count
-                )
-
-                if reusableTokenCount > 0 {
-                    if engine.trimKV(autocompleteSequenceID, Int32(reusableTokenCount)) {
-                        logCacheRestoration(sequenceID: autocompleteSequenceID)
-                        let remaining = Array(promptTokens[reusableTokenCount...])
-                        if !remaining.isEmpty {
-                            // Seed for the reuse path is sampled at the end of this decodePrompt;
-                            // apply the word-continuation constraint to it like the fresh path does.
-                            engine.setForceWordContinuation(
-                                autocompleteSequenceID,
-                                healingPrefix.isEmpty && options.forceWordContinuation
-                            )
-                            setCompletionPrefix(healingPrefix, sequenceID: autocompleteSequenceID)
-                            engine.setBannedSeedToken(autocompleteSequenceID, options.bannedSeedToken ?? -1)
-                            // Per-token log-probabilities cost two O(vocab) passes each in the
-                            // engine; only compute them when the confidence gate would actually
-                            // read them. Re-assert per request: the floor is not part of the
-                            // sampling fingerprint, so a reused sequence must not carry a stale flag.
-                            engine.setComputeLogprob(autocompleteSequenceID, options.computesLogprob)
-                            setAbortTarget(autocompleteSequenceID)
-                            var mutableRemaining = remaining
-                            let status = engine.decodePrompt(
-                                autocompleteSequenceID,
-                                &mutableRemaining,
-                                Int32(mutableRemaining.count),
-                                Int32(reusableTokenCount)
-                            )
-                            if status == .cancelled {
-                                // The caller's request was superseded between prompt batches. Do NOT rebuild
-                                // fresh here: that would decode the full stale prompt right after
-                                // its cancellation. A partially decoded new prompt has no matching
-                                // Swift description yet, so discard it and surface cancellation.
-                                engine.destroySequence(autocompleteSequenceID)
-                                autocompleteSequenceID = -1
-                                throw CancellationError()
-                            }
-                            if status != .ok {
-                                // Reuse failed mid-decode; fall through to fresh build.
-                                engine.destroySequence(autocompleteSequenceID)
-                                autocompleteSequenceID = -1
-                                return try buildFreshSequence(promptTokens: promptTokens, healingPrefix: healingPrefix, options: options)
-                            }
-                        }
-                        CotabbyLogger.runtime.debug(
-                            "KV prefix reused",
-                            metadata: [
-                                "reused_tokens": .stringConvertible(reusableTokenCount),
-                                "decoded_delta_tokens": .stringConvertible(promptTokens.count - reusableTokenCount)
-                            ]
-                        )
-                        return autocompleteSequenceID
+            if reusableTokenCount > 0 {
+                if engine.trimKV(cached.id, Int32(reusableTokenCount)) {
+                    logCacheRestoration(sequenceID: cached.id)
+                    let status = decodeReusedSuffix(
+                        sequenceID: cached.id,
+                        preparation: preparation,
+                        reusableTokenCount: reusableTokenCount,
+                        options: options,
+                        operationID: operationID
+                    )
+                    if status == .cancelled {
+                        // The caller's request was superseded between prompt batches. Do NOT
+                        // rebuild fresh here: that would decode the full stale prompt right after
+                        // its cancellation. A partially decoded new prompt has no matching
+                        // description, so discard it and surface cancellation.
+                        destroyCachedSequence()
+                        throw CancellationError()
                     }
-
-                    logTrimRejectionIfNeeded(reusableTokenCount: reusableTokenCount)
+                    if status != .ok {
+                        // Reuse failed mid-decode; fall back to a fresh build.
+                        destroyCachedSequence()
+                        return try buildFreshSequence(preparation: preparation, options: options, operationID: operationID)
+                    }
+                    // Recorded only now that the entire prompt decoded successfully.
+                    cachedSequence = CachedSequence(
+                        id: cached.id,
+                        promptBytes: preparation.promptBytes,
+                        promptTokens: promptTokens,
+                        fingerprint: preparation.fingerprint
+                    )
+                    lastReusedPromptTokens = reusableTokenCount
+                    CotabbyLogger.runtime.debug(
+                        "KV prefix reused",
+                        metadata: [
+                            "reused_tokens": .stringConvertible(reusableTokenCount),
+                            "decoded_delta_tokens": .stringConvertible(promptTokens.count - reusableTokenCount)
+                        ]
+                    )
+                    return cached.id
                 }
+
+                logTrimRejectionIfNeeded(reusableTokenCount: reusableTokenCount)
             }
         }
 
-        if autocompleteSequenceID >= 0 {
-            engine.destroySequence(autocompleteSequenceID)
-            autocompleteSequenceID = -1
-        }
-        return try buildFreshSequence(promptTokens: promptTokens, healingPrefix: healingPrefix, options: options)
+        destroyCachedSequence()
+        return try buildFreshSequence(preparation: preparation, options: options, operationID: operationID)
     }
 
+    /// Decodes the part of the new prompt that follows the restored prefix into the reused
+    /// sequence. `reusableTokenCount` is always below the prompt's token count, so there is at
+    /// least one token to decode and a seed token is sampled at its end.
+    private func decodeReusedSuffix(
+        sequenceID: Int32,
+        preparation: PreparedPrompt,
+        reusableTokenCount: Int,
+        options: LlamaGenerationOptions,
+        operationID: UUID
+    ) -> EngineStatus {
+        // The seed for the reuse path is sampled at the end of this decodePrompt; apply the
+        // word-continuation constraint to it like the fresh path does.
+        engine.setForceWordContinuation(
+            sequenceID,
+            preparation.healingPrefix.isEmpty && options.forceWordContinuation
+        )
+        setCompletionPrefix(preparation.healingPrefix, sequenceID: sequenceID)
+        // Per-token log-probabilities cost two O(vocab) passes each in the engine; only compute
+        // them when the confidence gate would actually read them. Re-assert per request: the
+        // floor is not part of the sampling fingerprint, so a reused sequence must not carry a
+        // stale flag.
+        engine.setComputeLogprob(sequenceID, options.computesLogprob)
+        setAbortTarget(sequenceID, operationID: operationID)
+        var remaining = Array(preparation.promptTokens[reusableTokenCount...])
+        return engine.decodePrompt(
+            sequenceID,
+            &remaining,
+            Int32(remaining.count),
+            Int32(reusableTokenCount)
+        )
+    }
+
+    /// Brings the live sequence's sampler in line with this request without touching its KV.
+    /// A sampling change (temperature, top-k, single-line mask) only affects how the next tokens
+    /// are drawn, never the cached prompt, so the native sampler chain is rebuilt in place instead
+    /// of destroying the reusable prefix. Returns false when there is no sequence to adopt or the
+    /// swap fails; the caller then rebuilds the sequence from scratch. Must be called while
+    /// holding `autocompleteLock`.
+    private func adoptSamplingIfNeeded(_ fingerprint: SamplingFingerprint, options: LlamaGenerationOptions) -> Bool {
+        guard let cached = cachedSequence else { return false }
+        guard cached.fingerprint != fingerprint else { return true }
+        guard engine.updateSampling(cached.id, Self.samplingConfig(from: options)) else {
+            return false
+        }
+        cachedSequence?.fingerprint = fingerprint
+        return true
+    }
+
+    /// Must be called with no cached sequence, while holding `autocompleteLock`. The new sequence
+    /// becomes the cached one only after its whole prompt decoded.
     private func buildFreshSequence(
-        promptTokens: [Int32],
-        healingPrefix: [UInt8],
-        options: LlamaGenerationOptions
+        preparation: PreparedPrompt,
+        options: LlamaGenerationOptions,
+        operationID: UUID
     ) throws -> Int32 {
+        let healingPrefix = preparation.healingPrefix
+        lastReusedPromptTokens = 0
         let config = Self.samplingConfig(from: options)
         let seqID = engine.createSequence(config)
         guard seqID >= 0 else {
@@ -748,8 +772,8 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
         // would be summed and then discarded.
         engine.setComputeLogprob(seqID, options.computesLogprob)
 
-        setAbortTarget(seqID)
-        var tokens = promptTokens
+        setAbortTarget(seqID, operationID: operationID)
+        var tokens = preparation.promptTokens
         let status = engine.decodePrompt(seqID, &tokens, Int32(tokens.count), 0)
         guard status == .ok else {
             engine.destroySequence(seqID)
@@ -761,7 +785,12 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
             throw LlamaRuntimeError.generationFailed("Prompt decoding failed.")
         }
 
-        autocompleteSequenceID = seqID
+        cachedSequence = CachedSequence(
+            id: seqID,
+            promptBytes: preparation.promptBytes,
+            promptTokens: preparation.promptTokens,
+            fingerprint: preparation.fingerprint
+        )
         return seqID
     }
 
@@ -865,9 +894,11 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
         return index
     }
 
-    /// Generation knobs that intentionally break KV reuse when changed.
+    /// The settings baked into the native sampler chain. A change swaps the chain in place
+    /// (`adoptSamplingIfNeeded`); it never invalidates the KV prefix. The output-token budget is
+    /// deliberately absent: the Swift decode loop enforces it, so performance tuning that moves the
+    /// budget between requests must not look like a different sampler.
     private struct SamplingFingerprint: Equatable {
-        let maxPredictionTokens: Int
         let temperature: Double
         let topK: Int
         let topP: Double
@@ -877,7 +908,6 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
         let singleLine: Bool
 
         init(options: LlamaGenerationOptions) {
-            maxPredictionTokens = options.maxPredictionTokens
             temperature = options.temperature
             topK = options.topK
             topP = options.topP

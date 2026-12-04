@@ -84,7 +84,7 @@ extension SuggestionCoordinator {
         let candidates = language.map { symSpellCorrector.completionCandidates(for: prefix, language: $0) } ?? []
         let personal = settingsSnapshot.isPhraseMemoryEnabled ? personalWordStore.model.completion(of: prefix) : nil
         return WordCompletionFallback.suffix(for: prefix, references: completionReferenceWords(context: context),
-                                             personalWord: personal, dictionaryCandidates: candidates)
+                                             personalWord: personal, dictionaryCandidates: candidates, locale: language?.caseLocale)
     }
 
     func wasDismissed(_ text: String, context: FocusedInputContext) -> Bool {

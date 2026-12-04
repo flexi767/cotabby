@@ -13,10 +13,9 @@ extension EngineAndModelPaneView {
     var powerSection: some View {
         Section("Power") {
             Toggle(
-                isOn: Binding(
-                    get: { suggestionSettings.isLowPowerModeAutoDisableEnabled },
-                    set: { suggestionSettings.setLowPowerModeAutoDisableEnabled($0) }
-                )
+                isOn: suggestionSettings.binding(\.isLowPowerModeAutoDisableEnabled) {
+                    $0.setLowPowerModeAutoDisableEnabled($1)
+                }
             ) {
                 SettingsRowLabel(
                     title: "Pause in Low Power Mode",
@@ -27,10 +26,9 @@ extension EngineAndModelPaneView {
             .settingsItem(.lowPowerModeAutoDisable)
 
             Toggle(
-                isOn: Binding(
-                    get: { suggestionSettings.isPowerBasedModelSwitchingEnabled },
-                    set: { suggestionSettings.setPowerBasedModelSwitchingEnabled($0) }
-                )
+                isOn: suggestionSettings.binding(\.isPowerBasedModelSwitchingEnabled) {
+                    $0.setPowerBasedModelSwitchingEnabled($1)
+                }
             ) {
                 SettingsRowLabel(
                     title: "Switch Based on Power Source",
@@ -46,14 +44,14 @@ extension EngineAndModelPaneView {
                 powerProfilePicker(
                     title: "On Battery",
                     systemImage: "battery.25",
-                    selection: batteryProfileBinding
+                    selection: powerProfileBinding(for: .battery)
                 )
                 .settingsItem(.batteryModel)
 
                 powerProfilePicker(
                     title: "Plugged In",
                     systemImage: "powerplug",
-                    selection: pluggedInProfileBinding
+                    selection: powerProfileBinding(for: .pluggedIn)
                 )
                 .settingsItem(.pluggedInModel)
             }
@@ -90,17 +88,10 @@ extension EngineAndModelPaneView {
         .pickerStyle(.menu)
     }
 
-    var batteryProfileBinding: Binding<PowerProfile> {
+    func powerProfileBinding(for source: PowerSource) -> Binding<PowerProfile> {
         Binding(
-            get: { powerProfileForDisplay(suggestionSettings.batteryProfile) },
-            set: { suggestionSettings.setBatteryProfile($0) }
-        )
-    }
-
-    var pluggedInProfileBinding: Binding<PowerProfile> {
-        Binding(
-            get: { powerProfileForDisplay(suggestionSettings.pluggedInProfile) },
-            set: { suggestionSettings.setPluggedInProfile($0) }
+            get: { powerProfileForDisplay(suggestionSettings.powerProfile(for: source)) },
+            set: { suggestionSettings.setPowerProfile($0, for: source) }
         )
     }
 

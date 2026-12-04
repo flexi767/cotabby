@@ -9,7 +9,7 @@ import SwiftUI
 /// behavior stays isolated here so the coordinator only has to reason about overlay state.
 ///
 /// Inline ghost text is rendered by `GhostTextPanelView` from a `GhostTextLayout` built in the
-/// host's own font (`GhostFontResolver`) on the host's own baseline (`GhostBaselinePolicy`). The
+/// host's own font (`HostTypefaceResolver`) on the host's own baseline (`GhostBaselinePolicy`). The
 /// controller keeps one `InlineSession` per shown suggestion: the full text, the anchor caret box it
 /// was first shown at, and how much of it the host already contains. Acceptance and type-through
 /// only advance that consumed count, so the glyphs that remain never move.
@@ -19,25 +19,28 @@ final class OverlayController: SuggestionOverlayControlling {
 
     private let suggestionSettings: SuggestionSettingsModel
 
-    /// Optional injection seam for tests. When set, `currentRenderModePolicy` returns this directly
-    /// instead of building one from live settings. Production code leaves this nil.
-    private let renderModePolicyOverride: CompletionRenderModePolicy?
-
     /// Built from the live `mirrorPreference` setting at call time rather than cached, so the user's
     /// Settings/menu-bar toggle takes effect on the very next presentation.
     private var currentRenderModePolicy: CompletionRenderModePolicy {
-        if let renderModePolicyOverride {
-            return renderModePolicyOverride
-        }
-        return CompletionRenderModePolicy(
-            userPreference: suggestionSettings.mirrorPreference
-        )
+        CompletionRenderModePolicy(userPreference: suggestionSettings.mirrorPreference)
     }
 
-    private(set) var state: OverlayState = .hidden(reason: "Overlay idle.") {
-        didSet {
-            onStateChange?(state)
-        }
+    /// What is presented and which requested presentation is held back from it. Every change to
+    /// either goes through this value's transitions (see `OverlayPresentationLifecycle`).
+    private var lifecycle = OverlayPresentationLifecycle<InlineSession>()
+
+    var state: OverlayState { lifecycle.state }
+
+    /// The text of a presentation `showSuggestion` accepted but has not applied yet (see
+    /// `SuggestionOverlayControlling.heldPresentationText`). A hold returns before the presentation
+    /// changes, so without this the coordinator could not tell its own in-flight present from a
+    /// stale ghost, and rejected a rapid Tab that followed an accept.
+    var heldPresentationText: String? { lifecycle.heldText }
+
+    /// Tells the subscriber what is presented now. Called after every presentation transition,
+    /// including one that presents the same thing again: what counts as a change is its to decide.
+    private func publishState() {
+        onStateChange?(state)
     }
 
     /// The inline renderer, reused across presentations; only its `content` changes per show.
@@ -55,104 +58,61 @@ final class OverlayController: SuggestionOverlayControlling {
         let geometry: SuggestionOverlayGeometry
         var fontResolution: GhostFontResolver.Resolution
         var baselineOffsetFromTop: CGFloat
-        /// "policy" (font metrics rule), "calibrated" (measured from a strip of the host's pixels),
-        /// or "pixel" (read from the capture that placed the caret).
-        var baselineSource: String
+        var baselineSource: BaselineSource
         var layout: GhostTextLayout
     }
 
-    private var inlineSession: InlineSession?
-    /// What each field's width samples have said about its typeface so far (see `TypefaceEvidence`).
-    /// Keyed by the field's session identity, which survives the field growing as text wraps.
-    private var typefaceEvidence: [UInt64: TypefaceEvidence] = [:]
-    /// Per field: the host's size measured from its own caret's advance along a line, for a web
-    /// field that reports no size (see `HostAdvanceFit`, `applyingHostAdvance`).
-    private var hostAdvanceFits: [UInt64: HostAdvanceFit] = [:]
-    /// Fields whose host named a face this Mac cannot load (Gemini's bundled Google Sans). The
-    /// name is not on every snapshot's style (Chromium answers only a size for some caret
-    /// positions), and one nameless snapshot was enough to let a width match flash Georgia in the
-    /// middle of an otherwise settled field. Once seen, the fact holds for the field's life.
-    private var unavailableNamedFaceFields: Set<UInt64> = []
-    /// The face each host text style last settled on, for fields that have measured nothing yet
-    /// (see `HostFaceMemory`). Lives as long as the controller, which is the app's lifetime.
-    private var hostFaceMemory = HostFaceMemory()
-    /// Which zoom ladder each host paints on, for snapping a pixel-matched size (see `HostZoomLadder`).
-    private let hostZoomLadders = HostZoomLadderResolver()
+    /// Where a session's baseline came from; the raw values are the `baseline_source` log field.
+    private enum BaselineSource: String {
+        /// The font-metrics rule (`GhostBaselinePolicy`).
+        case policy
+        /// Measured from a strip of the host's pixels (`HostBaselineCalibrator`).
+        case calibrated
+        /// Read from the capture that placed the caret (`PixelCaretLocator`).
+        case pixel
+    }
+
     /// Measures the caret from the host's pixels for paragraphs AX exposes only as one union run
     /// (see `PixelCaretLocator`). Owned here because the measurement is a presentation concern:
     /// it decides where the ghost is drawn and whether it can be drawn inline at all.
     private let pixelCaretLocator = PixelCaretLocator()
-    /// Retires a held presentation: a show or hide that arrives while the pixels are still being
-    /// read bumps this, and the late measurement is dropped instead of resurrecting stale text.
-    private var pixelCaretShowToken: UInt64 = 0
-    /// True while the ghost has been taken down so a capture can read the run it covered; the
-    /// held presentation puts it back. A typed-through advance meanwhile cannot render into the
-    /// hidden panel and asks for a fresh present instead (`advanceInline`).
-    private var panelHeldForCapture = false
-    /// The text of a presentation `showSuggestion` accepted but has not applied yet (see
-    /// `SuggestionOverlayControlling.heldPresentationText`). Both holds below return before `state`
-    /// is reassigned, so without this the coordinator could not tell its own in-flight present
-    /// from a stale ghost, and rejected a rapid Tab that followed an accept. Cleared by every show
-    /// that is applied, by every newer show before it decides to hold, and by `hide`.
-    private(set) var heldPresentationText: String?
     /// Measures web hosts' painted baselines; nil where screen capture is unwanted (tests).
     private let baselineCalibrator: HostBaselineCalibrator?
-    /// The faces an Electron host ships in its bundle, for the pixel match (see the registry).
-    private let hostBundledFonts = HostBundledFontRegistry()
+    /// The face and size each field's ghost is drawn in, and what the field measured to get there.
+    private let typefaces: HostTypefaceResolver
 
-    /// Where `hostFaceMemory` is kept between launches; nil keeps it in memory only (tests).
-    private let faceMemoryDefaults: UserDefaults?
-    static let faceMemoryDefaultsKey = "cotabbyHostFaceMemory"
-
-    /// `"<bundle id>|<font name>"` pairs already handed to `HostFontRegistry`, so a font the host
-    /// bundle does not contain is looked up once rather than on every render. Grows only with the
-    /// number of distinct unresolvable fonts actually encountered, which is small.
-    private var requestedHostFonts: Set<String> = []
+    /// `@MainActor` with stored properties, so without this Swift routes the deinit through the
+    /// back-deployed `swift_task_deinitOnExecutorMainActorBackDeploy` shim, whose
+    /// `TaskLocal::StopLookupScope` frees a pointer it never allocated on macOS 15 and aborts the
+    /// process (CI's test host crashed releasing one in a test). The app owns one controller for
+    /// its lifetime and tests release theirs on the main thread, so the panels and tasks it holds
+    /// are still released there; nothing here needs the executor hop.
+    nonisolated deinit {}
 
     init(
         suggestionSettings: SuggestionSettingsModel,
-        renderModePolicyOverride: CompletionRenderModePolicy? = nil,
         baselineCalibrator: HostBaselineCalibrator? = nil,
         faceMemoryDefaults: UserDefaults? = nil
     ) {
         self.suggestionSettings = suggestionSettings
-        self.renderModePolicyOverride = renderModePolicyOverride
         self.baselineCalibrator = baselineCalibrator
-        self.faceMemoryDefaults = faceMemoryDefaults
-        self.hostFaceMemory = HostFaceMemory(restoring: faceMemoryDefaults?.data(forKey: Self.faceMemoryDefaultsKey))
+        self.typefaces = HostTypefaceResolver(
+            suggestionSettings: suggestionSettings,
+            baselineCalibrator: baselineCalibrator,
+            faceMemoryDefaults: faceMemoryDefaults
+        )
         // Every fresh read of the host's caret is also a measurement of its text size (see
-        // `recordAdvanceCapture`); `[weak self]` because the locator is owned by this controller.
+        // `HostTypefaceResolver.recordAdvanceCapture`); `[weak self]` because the locator and the
+        // resolver are owned by this controller.
         pixelCaretLocator.onFreshCapture = { [weak self] request, measurement in
-            self?.recordAdvanceCapture(measurement, request: request)
+            self?.typefaces.recordAdvanceCapture(measurement, request: request)
+        }
+        typefaces.onHostFontRegistered = { [weak self] fontName in
+            self?.redrawInlineAfterFontRegistration(fontName: fontName)
         }
     }
 
-    /// Saves the face memory after a record changed it (a new style settled, or its size or pitch
-    /// moved): once per field at most, not once per presentation.
-    private func saveFaceMemory() {
-        faceMemoryDefaults?.set(hostFaceMemory.encoded(), forKey: Self.faceMemoryDefaultsKey)
-    }
-
-    private lazy var panel: OverlayPanel = {
-        let panel = OverlayPanel(
-            contentRect: CGRect(x: 0, y: 0, width: 10, height: 10),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: true
-        )
-        // A non-activating panel lets Cotabby draw UI near the caret without stealing focus
-        // from the app the user is actively typing into.
-        panel.isReleasedWhenClosed = false
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.ignoresMouseEvents = true
-        panel.hasShadow = false
-        // Ghost text should feel like immediate ink at the caret, not a window being presented.
-        panel.animationBehavior = .none
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        return panel
-    }()
+    private lazy var panel = NonActivatingPanel.makeDisplayOnly()
 
     /// Sizes and positions the overlay using the render mode the policy picks for this geometry.
     /// An inline pick that cannot be laid out honestly (the text needs a second row but the host
@@ -162,9 +122,7 @@ final class OverlayController: SuggestionOverlayControlling {
             hide(reason: "Overlay not shown because the suggestion was empty.")
             return
         }
-        pixelCaretShowToken &+= 1
-        panelHeldForCapture = false
-        heldPresentationText = nil
+        lifecycle.beginShow()
         // A caret the host has not yet moved for text it has already published (see
         // `CaretLagPolicy`): the next snapshot brings the real one, and a ghost drawn from this one
         // would sit over the typed text, sized from an empty line's box.
@@ -178,14 +136,14 @@ final class OverlayController: SuggestionOverlayControlling {
                     "chars": .stringConvertible(requestedGeometry.lineTextBeforeCaret?.count ?? 0)
                 ]
             )
-            heldPresentationText = text
+            lifecycle.holdForCaretLag(text: text)
             return
         }
         // A caret inside a union-run paragraph is placed from the host's pixels (see
         // `pixelPlacedGeometry`); a presentation waiting for that capture returns here and runs again.
         guard let geometry = pixelPlacedGeometry(requestedGeometry, text: text) else { return }
 
-        // Decide on the fade using the panel state captured *before* `state` is reassigned below, so
+        // Decide on the fade using the state *before* this presentation is applied below, so
         // the animation plays only on a genuine appearance, never on a reposition or streamed update.
         let fadesIn = SuggestionFadeInPolicy.shouldFadeIn(
             isEnabled: suggestionSettings.fadeInSuggestions,
@@ -193,10 +151,7 @@ final class OverlayController: SuggestionOverlayControlling {
             reduceMotionEnabled: reduceMotionEnabled
         )
 
-        var mode = currentRenderModePolicy.mode(
-            for: geometry,
-            bundleIdentifier: geometry.bundleIdentifier
-        )
+        let mode = currentRenderModePolicy.mode(for: geometry)
 
         CotabbyLogger.suggestion.debug(
             "Show suggestion",
@@ -220,16 +175,18 @@ final class OverlayController: SuggestionOverlayControlling {
 
         switch mode {
         case .inline:
-            if let reason = showInline(text: text, geometry: geometry) {
-                mode = .mirror(reason: reason)
+            switch showInline(text: text, geometry: geometry) {
+            case .presented(let session):
+                lifecycle.presentInline(session, text: text, geometry: geometry)
+            case .declined(let reason):
                 showMirror(text: text, geometry: geometry, reason: reason)
+                lifecycle.presentMirror(text: text, geometry: geometry, reason: reason)
             }
         case .mirror(let reason):
-            inlineSession = nil
             showMirror(text: text, geometry: geometry, reason: reason)
+            lifecycle.presentMirror(text: text, geometry: geometry, reason: reason)
         }
-
-        state = .visible(text: text, geometry: geometry, mode: mode)
+        publishState()
 
         if fadesIn {
             fadeInPanel()
@@ -256,8 +213,8 @@ final class OverlayController: SuggestionOverlayControlling {
     private func pixelPlacedGeometry(_ requestedGeometry: SuggestionOverlayGeometry, text: String) -> SuggestionOverlayGeometry? {
         guard let request = pixelCaretRequest(for: requestedGeometry) else { return requestedGeometry }
         let covered = panelCovers(request.runFrame)
-        let measured = pixelCaretLocator.cachedMeasurement(for: request)
-            ?? (covered ? pixelCaretLocator.extrapolatedMeasurement(for: request) : nil)
+        let status = pixelCaretLocator.status(of: request)
+        let measured = status.measurement ?? (covered ? pixelCaretLocator.extrapolatedMeasurement(for: request) : nil)
         if let measured {
             return requestedGeometry.withPixelMeasuredCaret(
                 measured.caretRect,
@@ -267,9 +224,8 @@ final class OverlayController: SuggestionOverlayControlling {
                 lineInkWidth: measured.lineInkWidth
             )
         }
-        guard !pixelCaretLocator.hasFailed(request) else { return requestedGeometry }
+        if case .failed = status { return requestedGeometry }
         if covered {
-            panelHeldForCapture = true
             panel.orderOut(nil)
             CotabbyLogger.suggestion.debug(
                 "Ghost taken down for a pixel caret read",
@@ -279,12 +235,12 @@ final class OverlayController: SuggestionOverlayControlling {
                 ]
             )
         }
-        let token = pixelCaretShowToken
-        // Marked before `locate`, not after it returns: a capture that fails or answers at once
-        // calls back synchronously, and that nested `showSuggestion` must be free to clear the mark.
-        heldPresentationText = text
+        // Held before `locate`, not after it returns: a capture that fails or answers at once
+        // calls back synchronously, and that nested `showSuggestion` must be free to retire the hold.
+        let ticket = lifecycle.holdForPixelCapture(text: text, panelTakenDown: covered)
         pixelCaretLocator.locate(request) { [weak self] _ in
-            guard let self, self.pixelCaretShowToken == token else { return }
+            // A show or hide since the hold retired it: the late read must not resurrect stale text.
+            guard let self, self.lifecycle.isCurrent(ticket) else { return }
             self.showSuggestion(text, geometry: requestedGeometry)
         }
         return nil
@@ -292,13 +248,10 @@ final class OverlayController: SuggestionOverlayControlling {
 
     /// Hides the floating panel and records why the overlay is no longer visible.
     func hide(reason: String) {
-        pixelCaretShowToken &+= 1
-        panelHeldForCapture = false
-        heldPresentationText = nil
         CotabbyLogger.suggestion.debug("Overlay hidden", metadata: ["stage": .string("overlay-hide"), "reason": .string(reason)])
         panel.orderOut(nil)
-        inlineSession = nil
-        state = .hidden(reason: reason)
+        lifecycle.hide(reason: reason)
+        publishState()
     }
 
     /// Mirrors the system Accessibility "Reduce Motion" preference, read live.
@@ -317,12 +270,18 @@ final class OverlayController: SuggestionOverlayControlling {
 
     // MARK: - Inline ghost text
 
-    /// Presents `text` anchored at the geometry's caret box as a fresh inline session. Returns the
-    /// reason the card must take over instead when no honest inline layout exists for this text and
-    /// geometry, nil when the ghost is up.
-    private func showInline(text: String, geometry: SuggestionOverlayGeometry) -> CompletionRenderMode.MirrorReason? {
-        let renderer: GhostBaselinePolicy.HostRenderer = geometry.isWebContentField ? .webEngine : .textKit
-        let fontResolution = resolveFont(for: geometry, renderer: renderer)
+    private enum InlineOutcome {
+        /// The ghost is drawn; the session is what redraws it.
+        case presented(InlineSession)
+        /// No honest inline layout exists for this text and geometry: the card must take over.
+        case declined(CompletionRenderMode.MirrorReason)
+    }
+
+    /// Draws `text` anchored at the geometry's caret box as a fresh inline session. The caller
+    /// records the outcome in `lifecycle`: a declined draw leaves the panel as it was.
+    private func showInline(text: String, geometry: SuggestionOverlayGeometry) -> InlineOutcome {
+        let renderer = geometry.hostRenderer
+        let fontResolution = typefaces.resolveFont(for: geometry, renderer: renderer)
         let policyOffset = GhostBaselinePolicy.baselineOffsetFromTop(
             font: fontResolution.font,
             boxHeight: geometry.caretRect.height,
@@ -333,45 +292,44 @@ final class OverlayController: SuggestionOverlayControlling {
         // strip, which is cut around a box the frame arithmetic guessed.
         let pixelOffset = geometry.pixelBaselineOffset
         let cachedOffset = pixelOffset ?? calibration.flatMap { baselineCalibrator?.cachedOffset(for: $0.key) }
+        let baselineOffsetFromTop = cachedOffset ?? policyOffset
         let anchorCaretRect = Self.refinedCaretRect(for: geometry, font: fontResolution)
-        var session = InlineSession(
-            fullText: text,
-            consumedUTF16: 0,
-            anchorCaretRect: anchorCaretRect,
-            geometry: geometry,
-            fontResolution: fontResolution,
-            baselineOffsetFromTop: cachedOffset ?? policyOffset,
-            baselineSource: pixelOffset != nil ? "pixel" : (cachedOffset == nil ? "policy" : "calibrated"),
-            layout: GhostTextLayout(
-                rows: [],
-                font: fontResolution.font,
-                boxHeight: 0,
-                baselineOffsetFromTop: 0,
-                keycapFrame: nil,
-                isTruncated: false,
-                contentBounds: .zero
-            )
-        )
         // Text follows the caret on its line: an inline ghost there could only sit on the host's own
         // characters, so the card under the caret shows the suggestion instead (the policy already
         // picks it under `auto`; this covers an explicit inline preference).
         guard geometry.isCaretAtEndOfLine else {
             logInlineDeclined(geometry: geometry, fontResolution: fontResolution, reason: .caretMidLine)
-            return .caretMidLine
+            return .declined(.caretMidLine)
         }
-        guard let layout = makeLayout(for: session) else {
+        guard let layout = makeLayout(
+            fullText: text,
+            consumedUTF16: 0,
+            anchorCaretRect: anchorCaretRect,
+            geometry: geometry,
+            fontResolution: fontResolution,
+            baselineOffsetFromTop: baselineOffsetFromTop
+        ) else {
             logInlineDeclined(geometry: geometry, fontResolution: fontResolution, reason: .inlineLayoutUnavailable)
-            return .inlineLayoutUnavailable
+            return .declined(.inlineLayoutUnavailable)
         }
-        session.layout = layout
-        inlineSession = session
+        let session = InlineSession(
+            fullText: text,
+            consumedUTF16: 0,
+            anchorCaretRect: anchorCaretRect,
+            geometry: geometry,
+            fontResolution: fontResolution,
+            baselineOffsetFromTop: baselineOffsetFromTop,
+            baselineSource: pixelOffset != nil ? .pixel : (cachedOffset == nil ? .policy : .calibrated),
+            layout: layout
+        )
         renderInline(session)
-        // Built after the render so the request knows where the panel now covers the host.
+        // Built after the render so the request knows where the panel now covers the host. Its
+        // answer arrives asynchronously, by when the caller has recorded this session.
         if cachedOffset == nil || calibration?.matchTypeface == true,
            let calibration = calibrationRequest(for: geometry, resolution: fontResolution, policyOffset: policyOffset) {
             startCalibration(calibration, for: geometry)
         }
-        return nil
+        return .presented(session)
     }
 
     /// The caret box to anchor the ghost at. Web hosts round caret boxes to whole pixels; when the
@@ -404,12 +362,6 @@ final class OverlayController: SuggestionOverlayControlling {
         return rect
     }
 
-    /// The host's face by report or measurement; for a web field the host never named, a face the
-    /// host's own pixels matched earlier in this field replaces the system stand-in.
-    /// The pixel measurement this geometry needs, or nil when AX already placed the caret. Only a
-    /// caret at the end of its paragraph is measured: the paragraph's last inked line then ends at
-    /// the caret. A caret inside the paragraph keeps the existing card, which is honest about not
-    /// knowing where the caret is.
     /// Fields taller than this are not one line; the single-line measurement would read the wrong
     /// ink. Chrome's address bar is 24pt; a multi-row composer starts around twice that.
     static let singleLineFieldMaximumHeight: CGFloat = 44
@@ -448,28 +400,30 @@ final class OverlayController: SuggestionOverlayControlling {
             caretX: geometry.caretRect.minX,
             line: line,
             textBeforeCaretOnLine: text,
-            font: resolveFont(for: geometry, renderer: .webEngine).font,
+            font: typefaces.resolveFont(for: geometry, renderer: .webEngine).font,
             isRightToLeft: geometry.isRightToLeft
         )
     }
 
+    /// The pixel measurement this geometry needs, or nil when AX already placed the caret: a caret
+    /// in a paragraph AX exposes as one union run, or one a single-line field could only estimate.
+    /// At the end of its line the caret is where the line's ink ends; with text after it, it is
+    /// found among the painted lines and places the card (`Request.caretIsMidLine`).
     private func pixelCaretRequest(for geometry: SuggestionOverlayGeometry) -> PixelCaretLocator.Request? {
         guard !geometry.isRightToLeft else { return nil }
         // A caret with text after it on its line gets the card, whose anchor a union run's
         // Accessibility answer cannot give either (Claude's composer: the field's right edge); its
         // pixels can, from the text before it (see `PixelCaretLocator.Request.caretIsMidLine`).
         let midLine = !geometry.isCaretAtEndOfLine
-        let renderer: GhostBaselinePolicy.HostRenderer = geometry.isWebContentField ? .webEngine : .textKit
-        let resolution = resolveFont(for: geometry, renderer: renderer)
+        let resolution = typefaces.resolveFont(for: geometry, renderer: geometry.hostRenderer)
         let font = resolution.font
         // The captures of a web field that reports no size measure its face's size (see
-        // `recordAdvanceCapture`, `takesHostAdvance`).
-        let recordsAdvance = !midLine && Self.takesHostAdvance(
-            provenance: resolution.provenance,
-            isWebContentField: geometry.isWebContentField,
-            reportsSize: geometry.resolvedFieldStyle?.fontPointSize != nil,
-            isSingleLineField: geometry.isSingleLineField
-        )
+        // `HostTypefaceResolver.recordAdvanceCapture`, `HostTypefaceResolver.takesHostAdvance`).
+        let recordsAdvance = !midLine && HostTypefaceResolver.takesHostAdvance(resolution, for: geometry)
+        // A size guessed from the caret's box may be well above the host's (a tall CSS line height),
+        // so its fit is allowed further down than one refining a measured size.
+        let maximumShrink = resolution.provenance.sizeIsCaretBoxGuess
+            ? HostAdvanceFit.caretBoxGuessMaximumShrink : HostAdvanceFit.maximumDeviation
         if let wrapped = geometry.wrappedRun {
             let trailingInkGap = PixelCaretLocator.trailingInkGap(after: wrapped.paragraphTextBeforeCaret, font: font)
                 ?? PixelCaretLocator.inkToCaretGap
@@ -487,7 +441,8 @@ final class OverlayController: SuggestionOverlayControlling {
                     verticalPadding: Self.oneLineRunVerticalPadding,
                     font: font,
                     recordsAdvance: recordsAdvance,
-                    caretIsMidLine: midLine
+                    caretIsMidLine: midLine,
+                    advanceFitMaximumShrink: maximumShrink
                 )
             }
             return PixelCaretLocator.Request(
@@ -502,7 +457,8 @@ final class OverlayController: SuggestionOverlayControlling {
                 trailingInkGap: trailingInkGap,
                 font: font,
                 recordsAdvance: recordsAdvance,
-                caretIsMidLine: midLine
+                caretIsMidLine: midLine,
+                advanceFitMaximumShrink: maximumShrink
             )
         }
         // A single-line field whose caret AX could only estimate (Chrome's address bar answers no
@@ -530,97 +486,9 @@ final class OverlayController: SuggestionOverlayControlling {
             font: font,
             recordsAdvance: recordsAdvance,
             // An address-bar query is often shorter than a paragraph's line ever gets.
-            advanceFitMinimumSpan: HostAdvanceFit.singleLineMinimumSpan
+            advanceFitMinimumSpan: HostAdvanceFit.singleLineMinimumSpan,
+            advanceFitMaximumShrink: maximumShrink
         )
-    }
-
-    private func resolveFont(
-        for geometry: SuggestionOverlayGeometry,
-        renderer: GhostBaselinePolicy.HostRenderer
-    ) -> GhostFontResolver.Resolution {
-        let resolution = GhostFontResolver.resolve(
-            GhostFontResolver.Input(
-                style: geometry.resolvedFieldStyle,
-                hostMetrics: geometry.hostTextMetrics,
-                caretBoxHeight: geometry.caretRect.height,
-                renderer: renderer,
-                sizeMultiplier: CGFloat(suggestionSettings.ghostTextSizeMultiplier)
-            )
-        )
-        let judged = applyingTypefaceEvidence(resolution, for: geometry)
-        let matched = Self.applyingMatchedTypeface(
-            judged,
-            match: baselineCalibrator?.cachedTypeface(for: typefaceKey(for: geometry)),
-            hostNamesFace: Self.hostNamesFace(geometry),
-            widthSample: heldWidthSample(for: geometry),
-            sizeMultiplier: CGFloat(suggestionSettings.ghostTextSizeMultiplier),
-            reportedSize: zoomStep(for: geometry).reportedSize,
-            zoomKind: zoomStep(for: geometry).kind
-        )
-        let sized = applyingHostAdvance(matched, for: geometry)
-        let remembered = rememberingHostFace(sized.resolution, advanceMeasured: sized.advanceMeasured, for: geometry)
-        requestHostFontIfNeeded(for: geometry)
-        return applyingUserSizeLimits(remembered)
-    }
-
-    /// The user's ghost-size floor and ceiling (Settings → Appearance → Ghost Text Size Limits) are
-    /// absolute bounds over whatever the host resolution produced: they say what the user is willing
-    /// to read, so a host that reports 6pt or a runaway caret estimate cannot override them. The face
-    /// and provenance stay as resolved; only the size moves, and `HostFaceMemory` above already
-    /// recorded the unclamped host size so the field's own measurement is not polluted by the limit.
-    private func applyingUserSizeLimits(_ resolution: GhostFontResolver.Resolution) -> GhostFontResolver.Resolution {
-        let clamped = GhostFontSizeLimits.clamped(
-            resolution.font.pointSize,
-            floor: CGFloat(suggestionSettings.ghostFontSizeFloor),
-            ceiling: CGFloat(suggestionSettings.ghostFontSizeCeiling)
-        )
-        guard abs(clamped - resolution.font.pointSize) > 0.01 else { return resolution }
-        return GhostFontResolver.Resolution(
-            font: GhostFontResolver.resized(resolution.font, to: clamped),
-            provenance: resolution.provenance,
-            widthAgreement: resolution.widthAgreement
-        )
-    }
-
-    /// Asks `HostFontRegistry` to load a face the host names but this process cannot instantiate.
-    /// Hosts that ship private fonts (Word's Aptos and Calibri live in its bundle and are installed
-    /// nowhere on the system) would otherwise render ghost text in a stand-in face forever.
-    /// Registration is deliberately not awaited: it does disk I/O that must not block a render, so
-    /// the current frame keeps the stand-in and the redraw below picks up the now-resolvable font.
-    /// Only hosts on `HostFontRegistry`'s allowlist ever reach the registry, which also verifies the
-    /// host's code signature before parsing anything: a focused app controls both the font name it
-    /// reports and the files in its bundle, so any other app keeps the stand-in.
-    private func requestHostFontIfNeeded(for geometry: SuggestionOverlayGeometry) {
-        guard let name = geometry.resolvedFieldStyle?.fontName,
-              GhostFontResolver.font(named: name, size: 12) == nil,
-              let bundleIdentifier = geometry.bundleIdentifier,
-              HostFontRegistry.isTrustedHost(bundleIdentifier: bundleIdentifier)
-        else { return }
-        // Ask at most once per (host, font) pair: this runs on every keystroke, so without the set a
-        // typeface that genuinely is not in the host's bundle would spawn a throwaway Task per render.
-        let requestKey = "\(bundleIdentifier)|\(name)"
-        guard !requestedHostFonts.contains(requestKey),
-              let bundleURL = runningHostBundleURL(for: bundleIdentifier)
-        else { return }
-        requestedHostFonts.insert(requestKey)
-        Task { [weak self] in
-            let registered = await HostFontRegistry.shared.ensureFontAvailable(
-                named: name, bundleIdentifier: bundleIdentifier, bundleURL: bundleURL
-            )
-            guard registered else { return }
-            self?.redrawInlineAfterFontRegistration(fontName: name)
-        }
-    }
-
-    /// The bundle the running host was launched from. Read from the process rather than looked up
-    /// by identifier through LaunchServices, which can name a different copy of the app than the
-    /// one the user is typing into. The focused field belongs to the frontmost app, so that instance
-    /// wins when several share the identifier.
-    private func runningHostBundleURL(for bundleIdentifier: String) -> URL? {
-        if let frontmost = NSWorkspace.shared.frontmostApplication, frontmost.bundleIdentifier == bundleIdentifier {
-            return frontmost.bundleURL
-        }
-        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first?.bundleURL
     }
 
     /// Re-renders a visible inline suggestion once a host font finishes registering. A suggestion
@@ -629,495 +497,12 @@ final class OverlayController: SuggestionOverlayControlling {
     /// actually resolving now, so a registration that reported success but left the name unusable
     /// cannot cause a pointless redraw loop.
     private func redrawInlineAfterFontRegistration(fontName: String) {
-        guard case .visible(let text, let geometry, let mode) = state,
-              mode == .inline,
+        guard case .inline(_, let text, let geometry) = lifecycle.presentation,
               geometry.resolvedFieldStyle?.fontName == fontName,
-              GhostFontResolver.font(named: fontName, size: 12) != nil
+              GhostFontResolver.font(named: fontName, size: 12) != nil,
+              case .presented(let session) = showInline(text: text, geometry: geometry)
         else { return }
-        _ = showInline(text: text, geometry: geometry)
-    }
-
-    /// A pixel-matched face in a web field that reports no size, or a single-line field's stand-in
-    /// (`takesHostAdvance`), takes the size the field's own caret advance measured (`HostAdvanceFit`)
-    /// or, until the field has measured one, the size an earlier field of the same style measured for
-    /// the same face. The match's own size comes from a short
-    /// strip whose size search is coarse, and its score says nothing about its size: Claude's Code
-    /// composer matched 15.1585 with 0.97 where the host paints 15.336 (2026-09-11). A host that
-    /// reports its size snaps the match to its zoom ladder instead (`applyingMatchedTypeface`).
-    /// `advanceMeasured` marks the result for `HostFaceMemory`.
-    private func applyingHostAdvance(
-        _ resolution: GhostFontResolver.Resolution,
-        for geometry: SuggestionOverlayGeometry
-    ) -> (resolution: GhostFontResolver.Resolution, advanceMeasured: Bool) {
-        guard Self.takesHostAdvance(
-            provenance: resolution.provenance,
-            isWebContentField: geometry.isWebContentField,
-            reportsSize: geometry.resolvedFieldStyle?.fontPointSize != nil,
-            isSingleLineField: geometry.isSingleLineField
-        ) else {
-            return (resolution, false)
-        }
-        let size: CGFloat
-        if let fit = hostAdvanceFits[geometry.focusedInputIdentityKey], fit.faceName == resolution.font.fontName,
-           let adopted = fit.adopted {
-            size = adopted.pointSize * max(CGFloat(suggestionSettings.ghostTextSizeMultiplier), 0.01)
-        } else if let key = hostStyleKey(for: geometry), let remembered = hostFaceMemory.face(for: key),
-                  remembered.advanceMeasured == true, remembered.fontName == resolution.font.fontName {
-            // Kept with the multiplier applied, under a key that includes it.
-            size = remembered.pointSize
-        } else {
-            return (resolution, false)
-        }
-        guard let font = GhostFontResolver.font(named: resolution.font.fontName, size: size) else {
-            return (resolution, false)
-        }
-        // A face the pixels named keeps saying so; a stand-in whose size alone was fitted says that.
-        let provenance: GhostFontResolver.Provenance = resolution.provenance == .pixelMatched ? .pixelMatched : .hostAdvanceFitted
-        return (GhostFontResolver.Resolution(font: font, provenance: provenance, widthAgreement: 1), true)
-    }
-
-    /// Whether a web field's ghost takes its size from the field's own caret advance
-    /// (`HostAdvanceFit`): only a field that reports no size, in a face its pixels named or, in a
-    /// single-line field, the stand-in. Chrome's address bar names no face, paints the system one,
-    /// and answers no bounds query; its caret-derived stand-in ran 7% large (15.5 where the caret's
-    /// own advance along five queries fitted 14.48 to 14.58, 2026-09-11), and no pixel match ever
-    /// names its face: the match reads a strip from the field's left edge, where the search icon
-    /// sits, not text. A
-    /// paragraph's stand-in stays out: its captures are fitted along one line in a face no pixel
-    /// has confirmed, and a wrong family fitted to width reads as the right one.
-    static func takesHostAdvance(
-        provenance: GhostFontResolver.Provenance,
-        isWebContentField: Bool,
-        reportsSize: Bool,
-        isSingleLineField: Bool
-    ) -> Bool {
-        guard isWebContentField, !reportsSize else { return false }
-        return provenance == .pixelMatched || (isSingleLineField && provenance.isFallbackFace)
-    }
-
-    /// Feeds a fresh capture of the caret on a paragraph's first line to its field's advance fit
-    /// (`HostAdvanceFit`): only for requests `pixelCaretRequest` marked, only a caret right after a
-    /// glyph (a trailing space's advance is the ghost's own, not a measurement), and only the
-    /// paragraph's first line, whose start every capture shares. The fit is taken in the ghost's face
-    /// at the host size it assumes, the user's size multiplier divided out.
-    private func recordAdvanceCapture(_ measurement: PixelCaretLocator.Measurement, request: PixelCaretLocator.Request) {
-        // A mid-line caret is placed from the ghost face's own advances, so it measures nothing.
-        guard request.recordsAdvance, !request.caretIsMidLine, measurement.lineIndex == 0, let face = request.font,
-              let last = request.paragraphTextBeforeCaret.last, !last.isWhitespace,
-              !request.paragraphTextBeforeCaret.contains(where: \.isNewline),
-              let hostFace = GhostFontResolver.font(
-                  named: face.fontName, size: face.pointSize / max(CGFloat(suggestionSettings.ghostTextSizeMultiplier), 0.01)
-              )
-        else { return }
-        let identity = request.focusedInputIdentityKey
-        var fit = hostAdvanceFits[identity] ?? HostAdvanceFit()
-        let lineKey = "\(Int(request.runFrame.minX.rounded()))|\(Int(measurement.lineRect.maxY.rounded()))"
-        let adopted = fit.record(
-            text: request.paragraphTextBeforeCaret, caretX: measurement.caretRect.minX, lineKey: lineKey, face: hostFace,
-            minimumSpan: request.advanceFitMinimumSpan
-        )
-        hostAdvanceFits[identity] = fit
-        guard let adopted, CotabbyLogger.suggestion.logLevel <= .debug else { return }
-        let assumedSize = Double(hostFace.pointSize)
-        let fittedSize = Double(adopted.pointSize)
-        let span = Double(adopted.span)
-        let metadata: Logger.Metadata = [
-            "stage": .string("advance-fit"),
-            "identity": .stringConvertible(identity),
-            "font": .string(hostFace.fontName),
-            "assumed_size": .stringConvertible(assumedSize),
-            "fitted_size": .stringConvertible(fittedSize),
-            "span": .stringConvertible(span),
-            "captures": .stringConvertible(adopted.captures),
-            "refinements": .stringConvertible(fit.refinements)
-        ]
-        CotabbyLogger.suggestion.debug("Host advance fit adopted", metadata: metadata)
-    }
-
-    /// The reported CSS size and zoom ladder a web field's pixel-matched size snaps to (see
-    /// `HostZoomLadder`). Every path that applies a pixel match goes through this, or a fresh
-    /// calibration re-applies the raw fit for a presentation (Georgia 17.892 between 18.0 frames,
-    /// once per streamed word, 2026-09-11).
-    private func zoomStep(for geometry: SuggestionOverlayGeometry) -> (reportedSize: CGFloat?, kind: HostZoomLadder.Kind?) {
-        guard geometry.isWebContentField else { return (nil, nil) }
-        return (geometry.resolvedFieldStyle?.fontPointSize, hostZoomLadders.kind(forBundleIdentifier: geometry.bundleIdentifier))
-    }
-
-    /// The key `HostFaceMemory` files a field's host text style under.
-    private func hostStyleKey(for geometry: SuggestionOverlayGeometry) -> HostFaceMemory.Key? {
-        HostFaceMemory.Key(
-            bundleIdentifier: geometry.bundleIdentifier,
-            urlString: geometry.focusedURLString,
-            isBrowser: BrowserAppDetector.isBrowser(bundleIdentifier: geometry.bundleIdentifier),
-            reportedSize: geometry.resolvedFieldStyle?.fontPointSize,
-            caretHeight: geometry.caretRect.height,
-            sizeMultiplier: CGFloat(suggestionSettings.ghostTextSizeMultiplier)
-        )
-    }
-
-    /// Records a field's settled face for its host's text style, and starts a field that has
-    /// measured nothing yet in the face its host's last field settled on (see `HostFaceMemory`).
-    /// A host that names its face never needs this: the resolver has that face already.
-    private func rememberingHostFace(
-        _ resolution: GhostFontResolver.Resolution,
-        advanceMeasured: Bool = false,
-        for geometry: SuggestionOverlayGeometry
-    ) -> GhostFontResolver.Resolution {
-        guard !Self.hostNamesFace(geometry), let key = hostStyleKey(for: geometry) else {
-            return resolution
-        }
-        let adoptedSample = typefaceEvidence[geometry.focusedInputIdentityKey]?.scalingSample != nil
-        if HostFaceMemory.isSettled(resolution.provenance, fieldAdoptedSample: adoptedSample) {
-            let face = HostFaceMemory.Face(
-                fontName: resolution.font.fontName, pointSize: resolution.font.pointSize, advanceMeasured: advanceMeasured ? true : nil
-            )
-            if hostFaceMemory.record(face, for: key) {
-                saveFaceMemory()
-            }
-            return resolution
-        }
-        guard HostFaceMemory.yieldsToMemory(resolution.provenance),
-              let remembered = hostFaceMemory.face(for: key),
-              let font = GhostFontResolver.font(named: remembered.fontName, size: remembered.pointSize)
-        else {
-            return resolution
-        }
-        return GhostFontResolver.Resolution(font: font, provenance: .hostRemembered, widthAgreement: 1)
-    }
-
-    /// The width sample a pixel match is sized to: the one the field adopted (the first long
-    /// enough, held for the field's life, see `TypefaceEvidence.scalingAdoptionLength`), so a
-    /// sample that grows with every poll cannot resize the ghost between presentations.
-    private func heldWidthSample(for geometry: SuggestionOverlayGeometry) -> TypefaceEvidence.Sample? {
-        typefaceEvidence[geometry.focusedInputIdentityKey]?.scalingSample ?? Self.widthSample(of: geometry)
-    }
-
-    /// Whether the host told us its face (even one this Mac cannot load).
-    private static func hostNamesFace(_ geometry: SuggestionOverlayGeometry) -> Bool {
-        geometry.resolvedFieldStyle?.fontName != nil || geometry.resolvedFieldStyle?.fontFamily != nil
-    }
-
-    /// Holds a width-matched face steady across the samples a field produces over its life.
-    ///
-    /// Inert for a field measured once (the resolver's own decision stands untouched) and for any
-    /// host whose named face loads. Two kinds of field reach the rules below:
-    ///   - a host that named a face this Mac cannot load (Gemini names its bundled Google Sans):
-    ///     once seen, the field renders the system face scaled to its longest sample for good,
-    ///     even on snapshots whose style momentarily carries only a size, which is what let a width
-    ///     match flash Georgia in the middle of an otherwise settled field;
-    ///   - a size-only field that keeps producing new, different width samples, judged by
-    ///     `TypefaceEvidence` (see the measured Gemini sequence there).
-    private func applyingTypefaceEvidence(
-        _ resolution: GhostFontResolver.Resolution,
-        for geometry: SuggestionOverlayGeometry
-    ) -> GhostFontResolver.Resolution {
-        let identity = geometry.focusedInputIdentityKey
-        switch resolution.provenance {
-        case .hostSizeMatchedFamily, .hostSizeSystem, .hostSizeScaledSystem:
-            break
-        case .caretDerived, .caretDerivedCalibrated:
-            // No face to judge here, but the field's samples are still recorded so the first one
-            // long enough is held for a later pixel match to take its size from.
-            if let sample = Self.widthSample(of: geometry) {
-                var evidence = typefaceEvidence[identity] ?? TypefaceEvidence()
-                Self.recordWidthSample(sample, in: &evidence, resolverFamily: nil, font: resolution.font, identity: identity)
-                typefaceEvidence[identity] = evidence
-            }
-            return resolution
-        default:
-            return resolution
-        }
-        // `size` is the host's (the families are judged against the host's own widths); every
-        // resolution built from it below takes the user's multiplier, which `resolution` already has.
-        let multiplier = CGFloat(suggestionSettings.ghostTextSizeMultiplier)
-        let size = geometry.resolvedFieldStyle?.fontPointSize ?? resolution.font.pointSize / max(multiplier, 0.01)
-        markUnavailableNamedFace(resolution, for: geometry)
-        var evidence = typefaceEvidence[identity] ?? TypefaceEvidence()
-        let sample = Self.widthSample(of: geometry)
-        if let sample {
-            let resolverFamily = resolution.provenance == .hostSizeMatchedFamily ? resolution.font.familyName : nil
-            Self.recordWidthSample(sample, in: &evidence, resolverFamily: resolverFamily, font: resolution.font, identity: identity)
-        }
-        if unavailableNamedFaceFields.contains(identity) {
-            typefaceEvidence[identity] = evidence
-            return Self.scaledSystemFace(size: size, evidence: evidence, sizeMultiplier: multiplier)
-        }
-        // A system face scaled to a width sample is scaled ONCE per field, to the first sample long
-        // enough (`TypefaceEvidence.scalingAdoptionLength`): a sample that grows poll by poll (the
-        // caret's own advance, `CaretAdvanceSampler`) would otherwise resize the ghost by a fraction
-        // of a point on every presentation.
-        // The adopted sample also outlives the caret sampler, which starts over at every line change
-        // and edit: a presentation between two samples reached here as the unscaled reported size
-        // and fell back to it (Claude's composer, 2026-09-10: the reported 14 for the painted 15.4,
-        // 49 times in six minutes, each for the first dozen characters after a new line or edit).
-        if resolution.provenance == .hostSizeScaledSystem || resolution.provenance == .hostSizeSystem,
-           evidence.scalingSample != nil {
-            typefaceEvidence[identity] = evidence
-            return Self.scaledSystemFace(
-                size: size,
-                evidence: evidence,
-                reportedSize: zoomStep(for: geometry).reportedSize,
-                zoomKind: zoomStep(for: geometry).kind,
-                sizeMultiplier: multiplier
-            )
-        }
-        guard let sample else {
-            return resolution
-        }
-        // The system face is the first candidate: while it fits every sample, another family that
-        // also fits is a coin flip on whole-point widths, not evidence (see `resolveBySize`).
-        let systemFamily = NSFont.systemFont(ofSize: size).familyName ?? ""
-        let verdict = evidence.verdict(candidates: [systemFamily] + GhostFontResolver.candidateFamilies) { family, sample in
-            family == systemFamily
-                ? GhostFontResolver.systemFaceFits(sample: sample.text, width: sample.width, size: size)
-                : GhostFontResolver.familyFits(family, sample: sample.text, width: sample.width, size: size)
-        }
-        typefaceEvidence[identity] = evidence
-        let hostFont: String = geometry.resolvedFieldStyle?.fontName ?? geometry.resolvedFieldStyle?.fontFamily ?? "-"
-        let evidenceMetadata: Logger.Metadata = [
-            "stage": .string("typeface-evidence"),
-            "identity": .stringConvertible(identity),
-            "sample": .string(String(sample.text.prefix(32))),
-            "resolver_family": .string(resolution.font.familyName ?? "-"),
-            "resolver_provenance": .string(resolution.provenance.rawValue),
-            "host_font": .string(hostFont),
-            "samples": .stringConvertible(evidence.samples.count),
-            "adopted": .string(evidence.adoptedFamily ?? "-"),
-            "verdict": .string("\(verdict)")
-        ]
-        CotabbyLogger.suggestion.debug("Typeface evidence", metadata: evidenceMetadata)
-        return Self.settledResolution(
-            for: verdict, replacing: resolution, systemFamily: systemFamily, size: size, evidence: evidence, sizeMultiplier: multiplier
-        )
-    }
-
-    /// Marks a field whose face the ghost cannot load, which from then on takes the system face
-    /// scaled to its own width (see `applyingTypefaceEvidence`).
-    private func markUnavailableNamedFace(_ resolution: GhostFontResolver.Resolution, for geometry: SuggestionOverlayGeometry) {
-        let identity = geometry.focusedInputIdentityKey
-        if Self.hostNamesFace(geometry), resolution.provenance != .hostSizeMatchedFamily {
-            unavailableNamedFaceFields.insert(identity)
-        }
-        // An Electron host that ships its editor's face (Claude's composer: Anthropic Sans) names
-        // none, and no installed family is it: a width match at the reported size is a near miss
-        // (Verdana at 14 fits Anthropic Sans at 15.4 within a percent) that flashed Verdana and
-        // Georgia between samples (2026-09-10). Such a field takes the honest stand-in, the system
-        // face scaled to its own width, until the pixel match names the bundled face.
-        if geometry.isWebContentField, !BrowserAppDetector.isBrowser(bundleIdentifier: geometry.bundleIdentifier),
-           !hostBundledFonts.candidateFontNames(forBundleIdentifier: geometry.bundleIdentifier).isEmpty {
-            unavailableNamedFaceFields.insert(identity)
-        }
-    }
-
-    /// Records a width sample in a field's evidence, logging the sample the evidence adopts when
-    /// that changes.
-    private static func recordWidthSample(
-        _ sample: TypefaceEvidence.Sample,
-        in evidence: inout TypefaceEvidence,
-        resolverFamily: String?,
-        font: NSFont,
-        identity: UInt64
-    ) {
-        let adoptedBefore = evidence.scalingSample
-        evidence.record(sample, resolverFamily: resolverFamily)
-        if let adopted = evidence.scalingSample, adopted != adoptedBefore {
-            logAdoptedWidthSample(adopted, font: font, identity: identity)
-        }
-    }
-
-    /// The face a typeface verdict settles on, or `resolution` when it settles nothing new: the
-    /// system face or a matched family replaces it, and an undecidable field takes the system face
-    /// scaled to its own width.
-    static func settledResolution(
-        for verdict: TypefaceEvidence.Verdict,
-        replacing resolution: GhostFontResolver.Resolution,
-        systemFamily: String,
-        size: CGFloat,
-        evidence: TypefaceEvidence,
-        sizeMultiplier: CGFloat = 1
-    ) -> GhostFontResolver.Resolution {
-        switch verdict {
-        case .singleSample:
-            return resolution
-        case .family(let family) where family == systemFamily:
-            guard resolution.font.familyName != systemFamily else { return resolution }
-            return userScaled(
-                GhostFontResolver.Resolution(font: NSFont.systemFont(ofSize: size), provenance: .hostSizeSystem, widthAgreement: 1),
-                by: sizeMultiplier
-            )
-        case .family(let family):
-            guard resolution.font.familyName != family, let font = GhostFontResolver.familyFont(family, size: size) else {
-                return resolution
-            }
-            return userScaled(
-                GhostFontResolver.Resolution(font: font, provenance: .hostSizeMatchedFamily, widthAgreement: resolution.widthAgreement),
-                by: sizeMultiplier
-            )
-        case .undecidable:
-            return scaledSystemFace(size: size, evidence: evidence, sizeMultiplier: sizeMultiplier)
-        }
-    }
-
-    /// One record per adopted sample: the text, the host's width of it, and what the current face
-    /// makes of the same text, so a ghost sized from a bad sample can be traced to the sample.
-    private static func logAdoptedWidthSample(_ sample: TypefaceEvidence.Sample, font: NSFont, identity: UInt64) {
-        guard CotabbyLogger.suggestion.logLevel <= .debug else { return }
-        let hostWidth = Double(sample.width)
-        let fontSize = Double(font.pointSize)
-        let fontWidth = Double(GhostFontResolver.width(of: sample.text, font: font))
-        let metadata: Logger.Metadata = [
-            "stage": .string("width-sample"),
-            "identity": .stringConvertible(identity),
-            "sample": .string(String(sample.text.prefix(40))),
-            "chars": .stringConvertible(sample.text.count),
-            "host_width": .stringConvertible(hostWidth),
-            "font": .string(font.fontName),
-            "font_size": .stringConvertible(fontSize),
-            "font_width": .stringConvertible(fontWidth)
-        ]
-        CotabbyLogger.suggestion.debug("Width sample adopted", metadata: metadata)
-    }
-
-    /// The host's measured width sample for this geometry, when it has one.
-    private static func widthSample(of geometry: SuggestionOverlayGeometry) -> TypefaceEvidence.Sample? {
-        guard let text = geometry.hostTextMetrics?.sampleText, let width = geometry.hostTextMetrics?.sampleWidth, width > 0 else {
-            return nil
-        }
-        return TypefaceEvidence.Sample(text: text, width: width)
-    }
-
-    /// The system face at the host's size, scaled to the field's adopted sample (the first one long
-    /// enough, held for the field's life, see `TypefaceEvidence.scalingAdoptionLength`). Until one
-    /// arrives the reported size is used as is: a size that followed every longer sample resized
-    /// Gemini's ghost three times in one sentence.
-    ///
-    /// Where the host's face is judged to be the system face itself (`reportedSize` and `zoomKind`
-    /// given), the host paints the reported size times a zoom step, and a scaled size within a
-    /// percent of such a product is that product, as for a pixel match (`applyingMatchedTypeface`):
-    /// a dozen-character sample of whole-point carets carries about half a percent, which showed as
-    /// 15.06 between the reported 15.0 and the pixel match's 15.0 in a system-font Chrome field
-    /// (three presentations, 2026-09-11). As a stand-in for another face (one the host names but
-    /// this Mac lacks, or one no family fits) the scaled size is that face's advance, not a size the
-    /// host set, and it is kept as the sample gives it.
-    ///
-    /// Every size here is the host's, measured from the host's own text, so the user's ghost size
-    /// multiplier is applied last, as `GhostFontResolver.resolve` applies it to the resolution this
-    /// replaces. Without it a field at a 60% multiplier rendered and remembered its ghost at the
-    /// host's full size (15.7 where 9.4 was asked for in Claude's composer, 2026-10-29).
-    static func scaledSystemFace(
-        size: CGFloat,
-        evidence: TypefaceEvidence,
-        reportedSize: CGFloat? = nil,
-        zoomKind: HostZoomLadder.Kind? = nil,
-        sizeMultiplier: CGFloat = 1
-    ) -> GhostFontResolver.Resolution {
-        guard let sample = evidence.scalingSample else {
-            return userScaled(
-                GhostFontResolver.Resolution(font: NSFont.systemFont(ofSize: size), provenance: .hostSizeSystem, widthAgreement: 1),
-                by: sizeMultiplier
-            )
-        }
-        let scaled = GhostFontResolver.scaledSystemResolution(size: size, sample: sample.text, width: sample.width)
-        guard let reportedSize, let zoomKind,
-              let snapped = HostZoomLadder.snappedSize(measured: scaled.font.pointSize, reported: reportedSize, kind: zoomKind),
-              snapped != scaled.font.pointSize
-        else {
-            return userScaled(scaled, by: sizeMultiplier)
-        }
-        let font = GhostFontResolver.resized(scaled.font, to: snapped)
-        let measured = GhostFontResolver.width(of: sample.text, font: font)
-        return userScaled(
-            GhostFontResolver.Resolution(
-                font: font, provenance: .hostSizeScaledSystem, widthAgreement: measured > 0 ? sample.width / measured : 1
-            ),
-            by: sizeMultiplier
-        )
-    }
-
-    /// A resolution at the host's size, resized by the user's ghost size multiplier. The width
-    /// agreement is the host-size face's, as in `GhostFontResolver.resolve`.
-    static func userScaled(_ resolution: GhostFontResolver.Resolution, by sizeMultiplier: CGFloat) -> GhostFontResolver.Resolution {
-        guard sizeMultiplier > 0, abs(sizeMultiplier - 1) > 0.001 else { return resolution }
-        return GhostFontResolver.Resolution(
-            font: GhostFontResolver.resized(resolution.font, to: resolution.font.pointSize * sizeMultiplier),
-            provenance: resolution.provenance,
-            widthAgreement: resolution.widthAgreement
-        )
-    }
-
-    /// The face and size the host's pixels matched replace a stand-in face, and a width-matched
-    /// family too: a strip of glyph shapes is stronger evidence than one or two whole-point width
-    /// samples (measured 2026-09-10: Chrome's Helvetica input width-matched Trebuchet MS for 108
-    /// presentations between pixel matches of Arial and Helvetica Neue). A face the host named is
-    /// never replaced, even one this Mac cannot load: the scaled system face is the honest stand-in
-    /// there (Gemini's Google Sans), and a near miss from the candidate list would look worse.
-    ///
-    /// A match must also agree with the width the host itself rendered, when one was measured: the
-    /// advance is the host's own metric, and a face whose advance of the sample text is off by more
-    /// than `matchedAdvanceTolerance` is at the wrong size whatever its shapes scored (Claude's
-    /// composer, 2026-09-10: the system face at 16.15 scored 0.89 on Anthropic Sans set at 15.4,
-    /// five percent wider than the caret's own travel). Within that tolerance the pixels name the
-    /// face and the sample sets its size: a web engine renders a face without the tracking
-    /// CoreText applies (Obsidian's system face at 16 advanced 1.5% less than CoreText's), and a
-    /// ghost whose advances are the host's lands every typed-through and accepted word where the
-    /// host puts it, at a glyph size a fraction of a pixel off.
-    ///
-    /// A web host paints its reported CSS size (`reportedSize`) times a factor from its zoom ladder
-    /// (`zoomKind`), and a matched size within a percent of such a product is that product (see
-    /// `HostZoomLadder`): the fit wanders by about half a percent between fields, and Obsidian's
-    /// 16px text matched at 16.10 drifted two device pixels by a line's end where 15.99 held every
-    /// word within one (2026-09-11).
-    static func applyingMatchedTypeface(
-        _ resolution: GhostFontResolver.Resolution,
-        match: HostBaselineCalibrator.TypefaceMatchRecord?,
-        hostNamesFace: Bool,
-        widthSample: TypefaceEvidence.Sample? = nil,
-        sizeMultiplier: CGFloat,
-        reportedSize: CGFloat? = nil,
-        zoomKind: HostZoomLadder.Kind? = nil
-    ) -> GhostFontResolver.Resolution {
-        func onLadder(_ size: CGFloat) -> CGFloat {
-            guard let reportedSize, let zoomKind else { return size }
-            return HostZoomLadder.snappedSize(measured: size, reported: reportedSize, kind: zoomKind) ?? size
-        }
-        guard let match, !hostNamesFace, Self.acceptsPixelMatch(resolution.provenance),
-              let unscaled = GhostFontResolver.font(named: match.fontName, size: match.pointSize),
-              let matched = GhostFontResolver.font(named: match.fontName, size: onLadder(match.pointSize) * max(sizeMultiplier, 0.01))
-        else {
-            return resolution
-        }
-        // A settled match (`HostBaselineCalibrator.settledTypefaceScore`) is the host's face at
-        // the host's size to within a few hundredths of a point (the correlation falls off a fifth
-        // of the scale a sixth of a point away): it keeps its own size and needs no sample's
-        // agreement. Measured 2026-09-10 in Chrome's contenteditable: a first twelve-character
-        // caret sample one advance short refused the system face matched at 15.05 with 0.96 and
-        // left the ghost at 13.7 for the field's life.
-        if let widthSample, widthSample.width > 0, !widthSample.text.isEmpty,
-           match.score < HostBaselineCalibrator.settledTypefaceScore {
-            let advance = GhostFontResolver.width(of: widthSample.text, font: unscaled)
-            guard advance > 0, abs(advance / widthSample.width - 1) <= Self.matchedAdvanceTolerance else {
-                return resolution
-            }
-            let fitted = GhostFontResolver.scaled(unscaled, toSample: widthSample.text, width: widthSample.width)
-            let sized = GhostFontResolver.resized(fitted, to: onLadder(fitted.pointSize) * max(sizeMultiplier, 0.01))
-            return GhostFontResolver.Resolution(font: sized, provenance: .pixelMatched, widthAgreement: 1)
-        }
-        return GhostFontResolver.Resolution(font: matched, provenance: .pixelMatched, widthAgreement: 1)
-    }
-
-    /// Relative disagreement between a pixel-matched face's advance and the host's measured
-    /// sample above which the match is not this text's size. A twelve-character sample of
-    /// whole-pixel caret positions carries about a percent of rounding.
-    static let matchedAdvanceTolerance: CGFloat = 0.02
-
-    /// Provenances the pixel match outranks: every stand-in, a width-matched family, and an
-    /// earlier pixel match (the field's record may have improved).
-    static func acceptsPixelMatch(_ provenance: GhostFontResolver.Provenance) -> Bool {
-        provenance.isFallbackFace || provenance == .hostSizeMatchedFamily || provenance == .pixelMatched
-    }
-
-    private func typefaceKey(for geometry: SuggestionOverlayGeometry) -> HostBaselineCalibrator.TypefaceKey {
-        HostBaselineCalibrator.TypefaceKey(focusedInputIdentityKey: geometry.focusedInputIdentityKey)
+        lifecycle.replaceInlineSession(session)
     }
 
     /// Starts measuring the host's baseline for the line the caret is on while the model is still
@@ -1153,13 +538,12 @@ final class OverlayController: SuggestionOverlayControlling {
         )
         // The capture runs while the model generates, so the first ghost for this text already
         // knows its caret and nothing is held at presentation time.
-        if let request = pixelCaretRequest(for: geometry),
-           pixelCaretLocator.cachedMeasurement(for: request) == nil, !pixelCaretLocator.hasFailed(request),
+        if let request = pixelCaretRequest(for: geometry), case .unknown = pixelCaretLocator.status(of: request),
            !panelCovers(request.runFrame) {
             pixelCaretLocator.locate(request) { _ in }
         }
-        let renderer: GhostBaselinePolicy.HostRenderer = context.isWebContentField ? .webEngine : .textKit
-        let fontResolution = resolveFont(for: geometry, renderer: renderer)
+        let renderer = geometry.hostRenderer
+        let fontResolution = typefaces.resolveFont(for: geometry, renderer: renderer)
         let policyOffset = GhostBaselinePolicy.baselineOffsetFromTop(
             font: fontResolution.font,
             boxHeight: context.caretRect.height,
@@ -1184,12 +568,12 @@ final class OverlayController: SuggestionOverlayControlling {
         let occludedFrom: CGFloat? = panel.isVisible && panel.frame.intersects(geometry.caretRect.insetBy(dx: -maximumStripReach, dy: 0))
             ? panel.frame.minX - Self.occlusionMargin
             : nil
-        let matchTypeface = !Self.hostNamesFace(geometry) && Self.acceptsPixelMatch(resolution.provenance)
+        let matchTypeface = !HostTypefaceResolver.hostNamesFace(geometry) && HostTypefaceResolver.acceptsPixelMatch(resolution.provenance)
         // A browser's bundle holds no page fonts; an Electron app's holds the faces its editor
         // is set in (Claude's composer: Anthropic Sans), which no installed candidate approximates.
         let isAppWebField = geometry.isWebContentField && !BrowserAppDetector.isBrowser(bundleIdentifier: geometry.bundleIdentifier)
         let hostFontNames = matchTypeface && isAppWebField
-            ? hostBundledFonts.candidateFontNames(forBundleIdentifier: geometry.bundleIdentifier)
+            ? typefaces.hostBundledFonts.candidateFontNames(forBundleIdentifier: geometry.bundleIdentifier)
             : []
         return HostBaselineCalibrator.Request(
             key: HostBaselineCalibrator.Key(
@@ -1204,8 +588,8 @@ final class OverlayController: SuggestionOverlayControlling {
             lineText: geometry.lineTextBeforeCaret,
             pointSize: font.pointSize,
             matchTypeface: matchTypeface,
-            sizeIsReported: Self.sizeIsReported(resolution.provenance),
-            sizeIsMeasured: Self.sizeIsMeasured(resolution.provenance),
+            sizeIsReported: HostTypefaceResolver.sizeIsReported(resolution.provenance),
+            sizeIsMeasured: HostTypefaceResolver.sizeIsMeasured(resolution.provenance),
             lineInkWidth: geometry.pixelLineInkWidth,
             occludedFrom: occludedFrom,
             hostFontNames: hostFontNames
@@ -1226,29 +610,6 @@ final class OverlayController: SuggestionOverlayControlling {
     private var maximumStripReach: CGFloat { HostBaselineCalibrator.maximumStripWidth + 4 }
     /// Points the excluded region was measured to extend past the panel's own frame.
     private static let occlusionMargin: CGFloat = 4
-
-    /// Whether the resolution's size came from the host (a plausible reported size, possibly
-    /// scaled to a width sample) rather than from the caret box.
-    static func sizeIsReported(_ provenance: GhostFontResolver.Provenance) -> Bool {
-        switch provenance {
-        case .hostFace, .hostFamily, .hostSizeMatchedFamily, .hostSizeScaledSystem, .hostSizeSystem, .hostFaceScaled, .pixelMatched,
-             .hostRemembered, .hostAdvanceFitted:
-            return true
-        case .caretDerived, .caretDerivedCalibrated:
-            return false
-        }
-    }
-
-    /// Whether the resolution's size was scaled to a width the host rendered (a bounds query or
-    /// the caret's own advance), which pins it within a couple of percent whatever the host said.
-    static func sizeIsMeasured(_ provenance: GhostFontResolver.Provenance) -> Bool {
-        switch provenance {
-        case .hostSizeScaledSystem, .hostFaceScaled, .caretDerivedCalibrated, .hostAdvanceFitted:
-            return true
-        case .hostFace, .hostFamily, .hostSizeMatchedFamily, .hostSizeSystem, .pixelMatched, .caretDerived, .hostRemembered:
-            return false
-        }
-    }
 
     /// Web hosts always: their boxes are rounded to pixels. Native hosts when the caret box is not
     /// the face's own TextKit line fragment, because then the policy has to guess where the extra
@@ -1276,8 +637,7 @@ final class OverlayController: SuggestionOverlayControlling {
     /// every later present on this line starts there.
     private func startCalibration(_ request: HostBaselineCalibrator.Request, for geometry: SuggestionOverlayGeometry) {
         baselineCalibrator?.calibrate(request) { [weak self] calibration in
-            guard let self, var session = self.inlineSession,
-                  case .visible(_, _, let mode) = self.state, case .inline = mode,
+            guard let self, var session = self.lifecycle.inlineSession,
                   session.geometry.focusedInputIdentityKey == geometry.focusedInputIdentityKey,
                   session.anchorCaretRect.maxY == geometry.caretRect.maxY
             else {
@@ -1286,24 +646,23 @@ final class OverlayController: SuggestionOverlayControlling {
             var changed = false
             if session.geometry.pixelBaselineOffset == nil, abs(session.baselineOffsetFromTop - calibration.baselineOffset) > 0.01 {
                 session.baselineOffsetFromTop = calibration.baselineOffset
-                session.baselineSource = "calibrated"
+                session.baselineSource = .calibrated
                 changed = true
             }
-            // The face goes through the path a present takes (`resolveFont`, which reads the match
-            // the calibrator just recorded), so the ghost re-rendered here is the one the next
-            // keystroke presents. Re-applying the fresh match to the session's own face skipped the
-            // size the field's caret advance had measured (`applyingHostAdvance`): Claude's Code
+            // The face goes through the path a present takes (`HostTypefaceResolver.resolveFont`,
+            // which reads the match the calibrator just recorded), so the ghost re-rendered here is
+            // the one the next keystroke presents. Re-applying the fresh match to the session's own
+            // face skipped the size the field's caret advance had measured: Claude's Code
             // composer, which reports no size, drew the match's raw 15.48 for a frame between 15.34
             // frames after each of two matches two seconds apart (2026-09-11).
-            let renderer: GhostBaselinePolicy.HostRenderer = session.geometry.isWebContentField ? .webEngine : .textKit
-            let rematched = self.resolveFont(for: session.geometry, renderer: renderer)
+            let rematched = self.typefaces.resolveFont(for: session.geometry, renderer: session.geometry.hostRenderer)
             if rematched.font != session.fontResolution.font {
                 session.fontResolution = rematched
                 changed = true
             }
             guard changed, let layout = self.makeLayout(for: session) else { return }
             session.layout = layout
-            self.inlineSession = session
+            self.lifecycle.replaceInlineSession(session)
             self.renderInline(session)
         }
     }
@@ -1315,8 +674,7 @@ final class OverlayController: SuggestionOverlayControlling {
     func advanceInline(to remainingText: String, insertedText: String) -> Bool {
         // With the panel down for a capture there is nothing on screen to slide; the fresh present
         // this asks for retires the held one and reads the caret for the advanced text itself.
-        guard !panelHeldForCapture,
-              var session = inlineSession, case .visible(_, _, let mode) = state, case .inline = mode else {
+        guard !lifecycle.isPanelTakenDownForCapture, var session = lifecycle.inlineSession else {
             return false
         }
         let full = session.fullText as NSString
@@ -1333,13 +691,13 @@ final class OverlayController: SuggestionOverlayControlling {
             return false
         }
         session.layout = layout
-        inlineSession = session
         renderInline(session)
 
         // The geometry the coordinator sees keeps its caret at the predicted insertion point so the
         // stability gate compares fresh AX carets against where the ghost actually is.
         let advancedCaret = predictedCaretRect(for: session)
-        state = .visible(text: remainingText, geometry: session.geometry.withCaretRect(advancedCaret), mode: .inline)
+        lifecycle.advanceInline(to: session, remainingText: remainingText, geometry: session.geometry.withCaretRect(advancedCaret))
+        publishState()
         return true
     }
 
@@ -1357,20 +715,52 @@ final class OverlayController: SuggestionOverlayControlling {
     }
 
     private func makeLayout(for session: InlineSession) -> GhostTextLayout? {
-        let geometry = session.geometry
+        makeLayout(
+            fullText: session.fullText,
+            consumedUTF16: session.consumedUTF16,
+            anchorCaretRect: session.anchorCaretRect,
+            geometry: session.geometry,
+            fontResolution: session.fontResolution,
+            baselineOffsetFromTop: session.baselineOffsetFromTop
+        )
+    }
+
+    // swiftlint:disable function_parameter_count
+    /// The rows for `fullText` past its consumed prefix, anchored at the caret box the session was
+    /// first shown at. Takes the session's inputs rather than a session so the first layout exists
+    /// before the session does: a session is only ever created with a layout that can be drawn.
+    private func makeLayout(
+        fullText: String,
+        consumedUTF16: Int,
+        anchorCaretRect: CGRect,
+        geometry: SuggestionOverlayGeometry,
+        fontResolution: GhostFontResolver.Resolution,
+        baselineOffsetFromTop: CGFloat
+    ) -> GhostTextLayout? {
+        // swiftlint:enable function_parameter_count
         let acceptanceHintLabel = suggestionSettings.acceptanceHintLabel(
             forBundleIdentifier: geometry.bundleIdentifier
         )
         let keycapWidth = acceptanceHintLabel.map(GhostTextPanelView.keycapWidth(for:)) ?? 0
+        // The user's bold/italic style is applied to the drawing face only. The plain host face
+        // still measures what the host will render (the accepted prefix), so a styled ghost keeps
+        // starting at the host's real caret after every accept.
+        let hostFont = fontResolution.font
+        let drawingFont = GhostFontStyler.styled(
+            hostFont,
+            bold: suggestionSettings.isGhostTextBold,
+            italic: suggestionSettings.isGhostTextItalic
+        )
         return GhostTextLayout.make(
             GhostTextLayout.Input(
-                fullText: session.fullText,
-                consumedUTF16: session.consumedUTF16,
-                font: session.fontResolution.font,
-                anchorTopLeft: CGPoint(x: session.anchorCaretRect.minX, y: session.anchorCaretRect.maxY),
-                boxHeight: session.anchorCaretRect.height,
-                baselineOffsetFromTop: session.baselineOffsetFromTop,
-                linePitch: linePitch(for: geometry, fontSize: session.fontResolution.font.pointSize),
+                fullText: fullText,
+                consumedUTF16: consumedUTF16,
+                font: drawingFont,
+                measuringFont: drawingFont == hostFont ? nil : hostFont,
+                anchorTopLeft: CGPoint(x: anchorCaretRect.minX, y: anchorCaretRect.maxY),
+                boxHeight: anchorCaretRect.height,
+                baselineOffsetFromTop: baselineOffsetFromTop,
+                linePitch: typefaces.linePitch(for: geometry, fontSize: hostFont.pointSize),
                 wrapBand: wrapBand(for: geometry),
                 isRightToLeft: geometry.isRightToLeft,
                 // A second row would paint over the host's own following lines; with text below
@@ -1380,61 +770,6 @@ final class OverlayController: SuggestionOverlayControlling {
                 keycapWidth: keycapWidth
             )
         )
-    }
-
-    /// Vertical distance between the host's lines: measured when the host let us (line APIs, a
-    /// character-bounds scan, sibling text runs), else the caret box height. For a TextKit host the
-    /// caret box IS the line fragment, so that is exact; for a web engine it is the content box and
-    /// can be a pixel short of the line box (Chrome: 15 or 16 for a 16.25 pitch), which matters
-    /// only until the field has a second line to measure. A row placed a pixel off beats the card:
-    /// measured live, the card at the end of a first line was the single most disliked behavior.
-    ///
-    /// A pitch no text of the ghost's size can have (`HostFaceMemory.isPlausiblePitch`) is a misread
-    /// and is neither used nor remembered: Obsidian's one-line runs three lines apart once gave 72pt
-    /// for 16pt text, and a capital alone on a fresh line in Claude gave 12.5pt for 15.3pt.
-    private func linePitch(for geometry: SuggestionOverlayGeometry, fontSize: CGFloat) -> CGFloat? {
-        let key = geometry.isWebContentField ? hostStyleKey(for: geometry) : nil
-        // The ghost's size carries the user's multiplier; the host's line-height does not.
-        let hostSize = fontSize / max(CGFloat(suggestionSettings.ghostTextSizeMultiplier), 0.01)
-        if let measured = geometry.hostTextMetrics?.linePitch, measured > 0,
-           HostFaceMemory.isPlausiblePitch(measured, pointSize: hostSize) {
-            if geometry.hostTextMetrics?.linePitchIsFromParagraphBox == true {
-                let remembered = key.flatMap { hostFaceMemory.pitch(for: $0) }
-                    .flatMap { HostFaceMemory.isPlausiblePitch($0, pointSize: hostSize) ? $0 : nil }
-                return Self.pitch(fromParagraphBox: measured, remembered: remembered)
-            }
-            if let key {
-                if hostFaceMemory.recordPitch(measured, for: key) {
-                    saveFaceMemory()
-                }
-            }
-            return measured
-        }
-        guard geometry.caretRect.height > 0, geometry.caretQuality != .estimated else {
-            return nil
-        }
-        // A web engine's caret box is the glyph box, shorter than the line (Claude's composer: 19
-        // for 22); a field of the same style that did measure its pitch knows the line-height.
-        if let key, let remembered = hostFaceMemory.pitch(for: key),
-           HostFaceMemory.isPlausiblePitch(remembered, pointSize: hostSize) {
-            return remembered
-        }
-        return geometry.caretRect.height
-    }
-
-    /// Points a remembered pitch may differ from a paragraph's box and still describe the same lines:
-    /// Chromium rounds the box out to whole points (24 for a 23.1pt line at 110%, 2026-09-11).
-    static let paragraphBoxPitchSlack: CGFloat = 1.5
-
-    /// The pitch for a paragraph's first line when the host gave only the paragraph's box: the pitch
-    /// this host style measured between two lines, when one is remembered and agrees with the box to
-    /// within its rounding, else the box. In a ProseMirror-style page at 110% the box read 24 where two
-    /// lines had measured 23.5 for the true 23.1, and every first wrap after the first sat a point
-    /// low. A remembered pitch further from the box belongs to another line-height of the same size
-    /// and page (a double-spaced text area beside a chat box) and does not replace it.
-    static func pitch(fromParagraphBox box: CGFloat, remembered: CGFloat?) -> CGFloat {
-        guard let remembered, abs(remembered - box) <= paragraphBoxPitchSlack else { return box }
-        return remembered
     }
 
     /// The horizontal band ghost rows may occupy (see `GhostWrapBandPolicy`).
@@ -1508,14 +843,11 @@ final class OverlayController: SuggestionOverlayControlling {
     private func ghostTextColor(for geometry: SuggestionOverlayGeometry) -> NSColor {
         let opacity = CGFloat(suggestionSettings.ghostTextOpacity)
         if geometry.isCorrection {
-            let green = isDarkAppearance
-                ? NSColor(srgbRed: 0.45, green: 0.85, blue: 0.45, alpha: 1)
-                : NSColor(srgbRed: 0.15, green: 0.60, blue: 0.20, alpha: 1)
-            return green.withAlphaComponent(opacity)
+            return GhostTextPalette.correction(dark: isDarkAppearance).withAlphaComponent(opacity)
         }
         let base = SuggestionTextColorCodec.nsColor(fromHex: suggestionSettings.customSuggestionTextColorHex)
             ?? fieldGhostColor(from: geometry.resolvedFieldStyle)
-            ?? (isDarkAppearance ? NSColor(white: 0.65, alpha: 1) : NSColor(white: 0.45, alpha: 1))
+            ?? GhostTextPalette.automaticText(dark: isDarkAppearance)
         return base.withAlphaComponent(opacity)
     }
 
@@ -1542,7 +874,10 @@ final class OverlayController: SuggestionOverlayControlling {
             visibleFrame: visibleFrame,
             showsAcceptanceHint: acceptanceHintLabel != nil,
             autoAcceptTrailingPunctuation: suggestionSettings.autoAcceptTrailingPunctuation,
-            sizeMultiplier: CGFloat(suggestionSettings.ghostTextSizeMultiplier),
+            sizeMultiplier: typefaces.ghostSizeMultiplier,
+            hostFontSize: typefaces.mirrorHostFontSize(for: geometry),
+            isBold: suggestionSettings.isGhostTextBold,
+            isItalic: suggestionSettings.isGhostTextItalic,
             reason: reason
         )
         let customGhostColor = SuggestionTextColorCodec.color(
@@ -1625,7 +960,7 @@ final class OverlayController: SuggestionOverlayControlling {
             "font_provenance": .string(session.fontResolution.provenance.rawValue),
             "width_agreement": .stringConvertible(Double(session.fontResolution.widthAgreement)),
             "baseline_offset": .stringConvertible(Double(session.baselineOffsetFromTop)),
-            "baseline_source": .string(session.baselineSource),
+            "baseline_source": .string(session.baselineSource.rawValue),
             "caret_x": .stringConvertible(Double(session.anchorCaretRect.minX)),
             "caret_x_reported": .stringConvertible(Double(session.geometry.caretRect.minX)),
             "caret_top": .stringConvertible(Double(session.anchorCaretRect.maxY)),
@@ -1705,9 +1040,4 @@ final class OverlayController: SuggestionOverlayControlling {
             ]
         )
     }
-}
-
-private final class OverlayPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
 }

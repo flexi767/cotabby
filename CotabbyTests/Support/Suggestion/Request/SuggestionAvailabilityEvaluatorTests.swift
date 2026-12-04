@@ -13,8 +13,8 @@ final class SuggestionAvailabilityEvaluatorTests: XCTestCase {
     private static let lowPower = "Cotabby is paused because Low Power Mode is on."
     private static let terminalApp = "Cotabby is not available in terminal apps."
     private static let integratedTerminal = "Cotabby is not available in the integrated terminal."
-    private static let inputMonitoring =
-        "Input Monitoring permission is required before Cotabby can react to typing."
+    private static let accessibility =
+        "Accessibility permission is required before Cotabby can react to typing."
 
     /// A focus snapshot for one gate axis. Context is nil unless a test needs field-level facts
     /// (URL, integrated-terminal flag, identity, preceding text).
@@ -66,7 +66,7 @@ final class SuggestionAvailabilityEvaluatorTests: XCTestCase {
         disabledAppBundleIdentifiers: Set<String> = [],
         disabledDomains: Set<String> = [],
         suggestInIntegratedTerminals: Bool = false,
-        inputMonitoringGranted: Bool = true,
+        accessibilityGranted: Bool = true,
         focusSnapshot: FocusSnapshot,
         file: StaticString = #filePath,
         line: UInt = #line
@@ -79,23 +79,11 @@ final class SuggestionAvailabilityEvaluatorTests: XCTestCase {
             disabledAppBundleIdentifiers: disabledAppBundleIdentifiers,
             disabledDomains: disabledDomains,
             suggestInIntegratedTerminals: suggestInIntegratedTerminals,
-            inputMonitoringGranted: inputMonitoringGranted,
-            focusSnapshot: focusSnapshot
-        )
-        let shouldSchedule = SuggestionAvailabilityEvaluator.shouldSchedulePrediction(
-            globallyEnabled: globallyEnabled,
-            temporarilyPaused: temporarilyPaused,
-            isLowPowerModeActive: isLowPowerModeActive,
-            isLowPowerModeAutoDisableEnabled: isLowPowerModeAutoDisableEnabled,
-            disabledAppBundleIdentifiers: disabledAppBundleIdentifiers,
-            disabledDomains: disabledDomains,
-            suggestInIntegratedTerminals: suggestInIntegratedTerminals,
-            inputMonitoringGranted: inputMonitoringGranted,
+            accessibilityGranted: accessibilityGranted,
             focusSnapshot: focusSnapshot
         )
 
         XCTAssertEqual(reason, expectedReason, file: file, line: line)
-        XCTAssertEqual(shouldSchedule, expectedReason == nil, "wrapper disagrees with reason", file: file, line: line)
     }
 
     // MARK: - Individual gates
@@ -185,8 +173,8 @@ final class SuggestionAvailabilityEvaluatorTests: XCTestCase {
         assertGate(nil, suggestInIntegratedTerminals: true, focusSnapshot: makeIntegratedTerminalSnapshot())
     }
 
-    func test_inputMonitoringDenied_pointsAtThePermission() {
-        assertGate(Self.inputMonitoring, inputMonitoringGranted: false, focusSnapshot: makeSnapshot())
+    func test_accessibilityDenied_pointsAtThePermission() {
+        assertGate(Self.accessibility, accessibilityGranted: false, focusSnapshot: makeSnapshot())
     }
 
     /// `.blocked` and `.unsupported` both surface their own reason verbatim so the menu can explain
@@ -202,30 +190,30 @@ final class SuggestionAvailabilityEvaluatorTests: XCTestCase {
 
         XCTAssertNil(
             SuggestionAvailabilityEvaluator.disabledReason(
-                inputMonitoringGranted: true,
+                accessibilityGranted: true,
                 focusSnapshot: blocked,
                 checkCapability: false
             )
         )
         XCTAssertEqual(
             SuggestionAvailabilityEvaluator.disabledReason(
-                inputMonitoringGranted: false,
+                accessibilityGranted: false,
                 focusSnapshot: blocked,
                 checkCapability: false
             ),
-            Self.inputMonitoring
+            Self.accessibility
         )
     }
 
     // MARK: - Guard ordering
 
     /// Each pair enables two gates at once; the earlier guard's copy must win. The order is
-    /// global off > paused > Low Power > app > domain > terminal > Input Monitoring > capability.
+    /// global off > paused > Low Power > app > domain > terminal > Accessibility > capability.
     func test_guardOrdering_earlierGateWins() {
         let unsupported = makeSnapshot(capability: .unsupported("No focused text input"))
 
         assertGate(Self.turnedOff, globallyEnabled: false, temporarilyPaused: true, focusSnapshot: makeSnapshot())
-        assertGate(Self.turnedOff, globallyEnabled: false, inputMonitoringGranted: false, focusSnapshot: makeSnapshot())
+        assertGate(Self.turnedOff, globallyEnabled: false, accessibilityGranted: false, focusSnapshot: makeSnapshot())
         assertGate(
             Self.paused,
             temporarilyPaused: true,
@@ -251,14 +239,14 @@ final class SuggestionAvailabilityEvaluatorTests: XCTestCase {
             disabledAppBundleIdentifiers: ["com.apple.Terminal"],
             focusSnapshot: makeSnapshot(applicationName: "Terminal", bundleIdentifier: "com.apple.Terminal")
         )
-        // Location rules beat the permission prompt: granting Input Monitoring would not help here.
+        // Location rules beat the permission prompt: granting Accessibility would not help here.
         assertGate(
             "Cotabby is disabled in TestApp.",
             disabledAppBundleIdentifiers: ["app.test"],
-            inputMonitoringGranted: false,
+            accessibilityGranted: false,
             focusSnapshot: makeSnapshot()
         )
-        assertGate(Self.inputMonitoring, inputMonitoringGranted: false, focusSnapshot: unsupported)
+        assertGate(Self.accessibility, accessibilityGranted: false, focusSnapshot: unsupported)
     }
 
     // MARK: - shouldCaptureVisualContext
@@ -266,7 +254,7 @@ final class SuggestionAvailabilityEvaluatorTests: XCTestCase {
     func test_shouldCaptureVisualContext_trueWhenAllowed() {
         XCTAssertTrue(
             SuggestionAvailabilityEvaluator.shouldCaptureVisualContext(
-                inputMonitoringGranted: true,
+                accessibilityGranted: true,
                 screenRecordingGranted: true,
                 focusSnapshot: makeSnapshot()
             )
@@ -278,7 +266,7 @@ final class SuggestionAvailabilityEvaluatorTests: XCTestCase {
     func test_shouldCaptureVisualContext_ignoresTransientFieldCapability() {
         XCTAssertTrue(
             SuggestionAvailabilityEvaluator.shouldCaptureVisualContext(
-                inputMonitoringGranted: true,
+                accessibilityGranted: true,
                 screenRecordingGranted: true,
                 focusSnapshot: makeSnapshot(capability: .blocked("Text is selected."))
             )
@@ -292,7 +280,7 @@ final class SuggestionAvailabilityEvaluatorTests: XCTestCase {
 
         XCTAssertFalse(
             SuggestionAvailabilityEvaluator.shouldCaptureVisualContext(
-                inputMonitoringGranted: true,
+                accessibilityGranted: true,
                 screenRecordingGranted: true,
                 focusSnapshot: snapshot,
                 isFastModeEnabled: true
@@ -300,7 +288,7 @@ final class SuggestionAvailabilityEvaluatorTests: XCTestCase {
         )
         XCTAssertFalse(
             SuggestionAvailabilityEvaluator.shouldCaptureVisualContext(
-                inputMonitoringGranted: true,
+                accessibilityGranted: true,
                 screenRecordingGranted: false,
                 focusSnapshot: snapshot
             )
@@ -317,7 +305,7 @@ final class SuggestionAvailabilityEvaluatorTests: XCTestCase {
             SuggestionAvailabilityEvaluator.shouldCaptureVisualContext(
                 isLowPowerModeActive: true,
                 isLowPowerModeAutoDisableEnabled: true,
-                inputMonitoringGranted: true,
+                accessibilityGranted: true,
                 screenRecordingGranted: true,
                 focusSnapshot: snapshot
             )
@@ -325,7 +313,7 @@ final class SuggestionAvailabilityEvaluatorTests: XCTestCase {
         XCTAssertFalse(
             SuggestionAvailabilityEvaluator.shouldCaptureVisualContext(
                 disabledAppBundleIdentifiers: ["app.test"],
-                inputMonitoringGranted: true,
+                accessibilityGranted: true,
                 screenRecordingGranted: true,
                 focusSnapshot: snapshot
             )
@@ -333,18 +321,77 @@ final class SuggestionAvailabilityEvaluatorTests: XCTestCase {
         XCTAssertFalse(
             SuggestionAvailabilityEvaluator.shouldCaptureVisualContext(
                 disabledDomains: ["bank.com"],
-                inputMonitoringGranted: true,
+                accessibilityGranted: true,
                 screenRecordingGranted: true,
                 focusSnapshot: makeBrowserSnapshot(url: "https://bank.com")
             )
         )
         XCTAssertFalse(
             SuggestionAvailabilityEvaluator.shouldCaptureVisualContext(
-                inputMonitoringGranted: false,
+                accessibilityGranted: false,
                 screenRecordingGranted: true,
                 focusSnapshot: snapshot
             )
         )
+    }
+
+    // MARK: - shouldKeepVisualContextWhileDisabled
+
+    private static let textSelected = "Text is currently selected."
+
+    private func keepsVisualContext(
+        reason: String = textSelected,
+        globallyEnabled: Bool = true,
+        disabledAppBundleIdentifiers: Set<String> = [],
+        screenRecordingGranted: Bool = true,
+        isFastModeEnabled: Bool = false,
+        focusSnapshot: FocusSnapshot
+    ) -> Bool {
+        SuggestionAvailabilityEvaluator.shouldKeepVisualContextWhileDisabled(
+            disabledReason: reason,
+            globallyEnabled: globallyEnabled,
+            disabledAppBundleIdentifiers: disabledAppBundleIdentifiers,
+            accessibilityGranted: true,
+            screenRecordingGranted: screenRecordingGranted,
+            focusSnapshot: focusSnapshot,
+            isFastModeEnabled: isFastModeEnabled
+        )
+    }
+
+    /// ⌘A in a chat composer blocks predictions until the next keystroke replaces the selection.
+    /// The field is unchanged, so its screen context must survive instead of being re-captured.
+    func test_keepVisualContext_whenTheFieldsOwnTransientStateDisablesPredictions() {
+        let selected = makeSnapshot(
+            capability: .blocked(Self.textSelected), context: CotabbyTestFixtures.focusedInputSnapshot()
+        )
+        XCTAssertTrue(keepsVisualContext(focusSnapshot: selected))
+        XCTAssertTrue(keepsVisualContext(
+            reason: "Missing caret bounds.",
+            focusSnapshot: makeSnapshot(
+                capability: .unsupported("Missing caret bounds."), context: CotabbyTestFixtures.focusedInputSnapshot()
+            )
+        ))
+    }
+
+    func test_keepVisualContext_endsForEnvironmentReasonsAndUnusableFields() {
+        let field = CotabbyTestFixtures.focusedInputSnapshot(bundleIdentifier: "app.test")
+        let selected = makeSnapshot(capability: .blocked(Self.textSelected), context: field)
+        let cases: [(label: String, keeps: Bool)] = [
+            ("environment reason", keepsVisualContext(reason: Self.turnedOff, focusSnapshot: selected)),
+            ("supported field", keepsVisualContext(focusSnapshot: makeSnapshot(context: field))),
+            ("no field", keepsVisualContext(focusSnapshot: makeSnapshot(capability: .blocked(Self.textSelected)))),
+            ("secure field", keepsVisualContext(focusSnapshot: makeSnapshot(
+                capability: .blocked(Self.textSelected),
+                context: CotabbyTestFixtures.focusedInputSnapshot(isSecure: true)
+            ))),
+            ("turned off", keepsVisualContext(globallyEnabled: false, focusSnapshot: selected)),
+            ("disabled app", keepsVisualContext(disabledAppBundleIdentifiers: ["app.test"], focusSnapshot: selected)),
+            ("no screen recording", keepsVisualContext(screenRecordingGranted: false, focusSnapshot: selected)),
+            ("fast mode", keepsVisualContext(isFastModeEnabled: true, focusSnapshot: selected))
+        ]
+        for (label, keeps) in cases {
+            XCTAssertFalse(keeps, label)
+        }
     }
 
     // MARK: - shouldSchedulePredictionWhenVisualContextBecomesReady
@@ -378,6 +425,31 @@ final class SuggestionAvailabilityEvaluatorTests: XCTestCase {
                 SuggestionAvailabilityEvaluator.shouldSchedulePredictionWhenVisualContextBecomesReady(
                     focusSnapshot: testCase.snapshot,
                     matching: identity
+                ),
+                testCase.expected,
+                testCase.name
+            )
+        }
+    }
+
+    func test_postAcceptanceHoldReportsTheTimeLeftAfterARecentAccept() {
+        let now: TimeInterval = 1_000
+        let cases: [(name: String, lastAcceptanceUptime: TimeInterval?, holdMilliseconds: Int, expected: Int)] = [
+            ("never accepted", nil, 500, 0),
+            ("accepted 370ms ago", now - 0.37, 500, 130),
+            ("accepted exactly at the limit", now - 0.5, 500, 0),
+            ("accepted 1s ago", now - 1, 500, 0),
+            ("hold off", now - 0.01, 0, 0),
+            // Uptime is monotonic, but a caller passing a future instant must not extend the hold.
+            ("acceptance in the future", now + 5, 500, 500)
+        ]
+
+        for testCase in cases {
+            XCTAssertEqual(
+                SuggestionAvailabilityEvaluator.postAcceptanceHoldRemainingMilliseconds(
+                    lastAcceptanceUptime: testCase.lastAcceptanceUptime,
+                    nowUptime: now,
+                    holdMilliseconds: testCase.holdMilliseconds
                 ),
                 testCase.expected,
                 testCase.name

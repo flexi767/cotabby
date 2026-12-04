@@ -7,20 +7,15 @@ import XCTest
 /// whichever one is stored.
 @MainActor
 final class SuggestionSettingsModelDoubleTapTests: XCTestCase {
-    private var suiteName: String!
     private var defaults: UserDefaults!
 
     override func setUp() {
         super.setUp()
-        suiteName = TestDefaults.uniqueSuiteName("cotabby.test.settingsModelDoubleTap.")
-        defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+        defaults = IsolatedUserDefaults.make()
     }
 
     override func tearDown() {
-        defaults.removePersistentDomain(forName: suiteName)
         defaults = nil
-        suiteName = nil
         super.tearDown()
     }
 
@@ -33,7 +28,7 @@ final class SuggestionSettingsModelDoubleTapTests: XCTestCase {
 
         XCTAssertFalse(model.isDoubleTapFullAcceptanceActive)
         XCTAssertTrue(model.isFullAcceptanceShortcutDefault)
-        XCTAssertEqual(model.fullAcceptanceDisplayLabel, SuggestionSettingsModel.defaultFullAcceptanceKeyLabel)
+        XCTAssertEqual(model.fullAcceptanceDisplayLabel, SuggestionSettingsStore.defaultFullAcceptanceKeyLabel)
         XCTAssertFalse(model.snapshot.doubleTapAcceptsEntireSuggestion)
     }
 
@@ -43,7 +38,7 @@ final class SuggestionSettingsModelDoubleTapTests: XCTestCase {
         model.setDoubleTapFullAcceptance()
 
         XCTAssertTrue(model.isDoubleTapFullAcceptanceActive)
-        XCTAssertEqual(model.fullAcceptanceKeyCode, SuggestionSettingsModel.disabledKeyCode)
+        XCTAssertEqual(model.fullAcceptanceKeyCode, SuggestionSettingsStore.disabledKeyCode)
         XCTAssertEqual(model.fullAcceptanceDisplayLabel, "Tab Tab")
         XCTAssertTrue(model.hasFullAcceptanceShortcut)
         XCTAssertFalse(model.isFullAcceptanceShortcutDefault)
@@ -51,7 +46,61 @@ final class SuggestionSettingsModelDoubleTapTests: XCTestCase {
 
         let reloaded = makeModel()
         XCTAssertTrue(reloaded.isDoubleTapFullAcceptanceActive)
-        XCTAssertEqual(reloaded.fullAcceptanceKeyCode, SuggestionSettingsModel.disabledKeyCode)
+        XCTAssertEqual(reloaded.fullAcceptanceKeyCode, SuggestionSettingsStore.disabledKeyCode)
+    }
+
+    /// The slot is one value in memory but still two facts on disk. These are the exact values
+    /// earlier builds wrote, so a build on either side of this change reads the other's defaults.
+    func test_slotIsPersistedAsTheSameKeyTripleAndFlag() {
+        let model = makeModel()
+
+        model.setDoubleTapFullAcceptance()
+        assertPersistedSlot(keyCode: 65_535, modifiers: 0, label: "None", doubleTap: true)
+
+        model.setFullAcceptanceKey(keyCode: 48, modifiers: [.option], label: "⌥ Tab")
+        assertPersistedSlot(
+            keyCode: 48,
+            modifiers: Int(ShortcutModifierMask.option.rawValue),
+            label: "⌥ Tab",
+            doubleTap: false
+        )
+
+        model.clearFullAcceptanceKey()
+        assertPersistedSlot(keyCode: 65_535, modifiers: 0, label: "None", doubleTap: false)
+    }
+
+    private func assertPersistedSlot(
+        keyCode: Int,
+        modifiers: Int,
+        label: String,
+        doubleTap: Bool,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(defaults.object(forKey: "cotabbyFullAcceptanceKeyCode") as? Int, keyCode, line: line)
+        XCTAssertEqual(defaults.object(forKey: "cotabbyFullAcceptanceKeyModifiers") as? Int, modifiers, line: line)
+        XCTAssertEqual(defaults.string(forKey: "cotabbyFullAcceptanceKeyLabel"), label, line: line)
+        XCTAssertEqual(defaults.object(forKey: "cotabbyDoubleTapAcceptsEntireSuggestion") as? Bool, doubleTap, line: line)
+    }
+
+    /// A double-tap flag saved while Accept Word was bound stays set if Accept Word is later
+    /// unbound by recording "no key" directly; it is inert until a key is bound again.
+    func test_doubleTapSurvivesAsInertWhenAcceptWordIsRecordedAsNoKey() {
+        let model = makeModel()
+        model.setDoubleTapFullAcceptance()
+
+        model.setAcceptanceKey(
+            keyCode: SuggestionSettingsStore.disabledKeyCode,
+            modifiers: [],
+            label: SuggestionSettingsStore.disabledKeyLabel
+        )
+
+        XCTAssertTrue(model.doubleTapAcceptsEntireSuggestion)
+        XCTAssertFalse(model.isDoubleTapFullAcceptanceActive)
+        XCTAssertTrue(makeModel().doubleTapAcceptsEntireSuggestion)
+
+        model.setAcceptanceKey(keyCode: 36, modifiers: [], label: "Return")
+        XCTAssertTrue(model.isDoubleTapFullAcceptanceActive)
+        XCTAssertEqual(model.fullAcceptanceDisplayLabel, "Return Return")
     }
 
     func test_recordingAOnePressKeyReplacesTheDoubleTap() {
@@ -69,14 +118,11 @@ final class SuggestionSettingsModelDoubleTapTests: XCTestCase {
         let model = makeModel()
         model.setDoubleTapFullAcceptance()
 
-        model.setFullAcceptanceKey(
-            keyCode: SuggestionSettingsModel.defaultFullAcceptanceKeyCode,
-            modifiers: [],
-            label: SuggestionSettingsModel.defaultFullAcceptanceKeyLabel
-        )
+        model.resetFullAcceptanceKey()
 
         XCTAssertTrue(model.isFullAcceptanceShortcutDefault)
         XCTAssertFalse(model.isDoubleTapFullAcceptanceActive)
+        XCTAssertEqual(makeModel().fullAcceptanceDisplayLabel, SuggestionSettingsStore.defaultFullAcceptanceKeyLabel)
     }
 
     func test_clearRemovesTheDoubleTapToo() {
@@ -87,7 +133,7 @@ final class SuggestionSettingsModelDoubleTapTests: XCTestCase {
 
         XCTAssertFalse(model.hasFullAcceptanceShortcut)
         XCTAssertFalse(model.doubleTapAcceptsEntireSuggestion)
-        XCTAssertEqual(model.fullAcceptanceDisplayLabel, SuggestionSettingsModel.disabledKeyLabel)
+        XCTAssertEqual(model.fullAcceptanceDisplayLabel, SuggestionSettingsStore.disabledKeyLabel)
     }
 
     func test_doubleTapCannotBeBoundWithoutAnAcceptWordKey() {
@@ -133,10 +179,10 @@ final class SuggestionSettingsModelDoubleTapTests: XCTestCase {
         let model = makeModel()
         model.setDoubleTapFullAcceptance()
         model.setPerAppAcceptKey(bundleIdentifier: "com.apple.Terminal", displayName: "Terminal",
-                                 keyCode: SuggestionSettingsModel.disabledKeyCode, modifiers: [], label: "None")
+                                 keyCode: SuggestionSettingsStore.disabledKeyCode, modifiers: [], label: "None")
 
         XCTAssertEqual(model.inheritedFullAcceptanceDisplayLabel(forBundleIdentifier: "com.apple.Terminal"),
-                       SuggestionSettingsModel.disabledKeyLabel)
+                       SuggestionSettingsStore.disabledKeyLabel)
     }
 
     func test_appsWithTheirOwnFullAcceptBindingKeepItOverTheDoubleTap() {
@@ -144,7 +190,7 @@ final class SuggestionSettingsModelDoubleTapTests: XCTestCase {
         model.setDoubleTapFullAcceptance()
         // Disable is an explicit per-app binding too: "no key accepts everything here".
         model.setPerAppFullAcceptKey(bundleIdentifier: "com.apple.Terminal", displayName: "Terminal",
-                                     keyCode: SuggestionSettingsModel.disabledKeyCode, modifiers: [], label: "None")
+                                     keyCode: SuggestionSettingsStore.disabledKeyCode, modifiers: [], label: "None")
         model.setPerAppAcceptKey(bundleIdentifier: "com.apple.mail", displayName: "Mail",
                                  keyCode: 36, modifiers: [], label: "Return")
 

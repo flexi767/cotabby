@@ -16,31 +16,40 @@ final class VisualContextCoordinator {
     private let screenshotContextGenerator: any ScreenshotContextGenerating
     private let screenRecordingPermissionProvider: @MainActor () -> Bool
     private let refreshIntervalNanoseconds: UInt64
-    private let excerptLifetimeNanoseconds: UInt64
+    private let excerptLifetimeSeconds: TimeInterval
     private let idlePauseSeconds: TimeInterval
-    private let now: () -> TimeInterval
     /// When the writer last typed or clicked (see `noteUserActivity`).
     private var lastActivityAt: TimeInterval = 0
     /// The session whose periodic refresh stopped because the writer went idle; the next activity
     /// in the same field restarts it with an immediate capture.
     private var refreshPausedSessionID: UUID?
+    private let now: () -> TimeInterval
     private var configuration = VisualContextConfiguration.default
-    private var refreshTask: Task<Void, Never>?
-    private var expiryTask: Task<Void, Never>?
-    private var excerptCapturedAt: TimeInterval?
-    private var activeSessionIdentity: FocusedInputSessionIdentity?
 
-    private(set) var status: VisualContextStatus = .idle
-    private(set) var latestExcerpt: String?
+    /// The session lifecycle. Status and excerpt are derived from it, never stored beside it.
+    private var phase = VisualContextSessionPhase.idle
+    private var tasks = Tasks()
 
-    private var activeAugmentationSession: FocusedInputAugmentationSession?
-    private var visualContextTask: Task<Void, Never>?
+    var status: VisualContextStatus { phase.status }
+    var latestExcerpt: String? { phase.excerpt?.text }
 
-    /// Debounce state for the capture pipeline. `pendingStartContext` is the field whose start is
-    /// currently waiting out the settle delay; a matching repeat call is ignored so a churning focus
-    /// doesn't keep re-arming the timer.
-    private var pendingStartTask: Task<Void, Never>?
-    private var pendingStartContext: FocusedInputSnapshot?
+    /// The async work a session can have in flight. All of it belongs to the current phase, so it
+    /// is always cancelled together when the session ends.
+    private struct Tasks {
+        /// Waits out the settle delay before a field's capture pipeline launches.
+        var settle: Task<Void, Never>?
+        var capture: Task<Void, Never>?
+        var refresh: Task<Void, Never>?
+        var expiry: Task<Void, Never>?
+
+        mutating func cancelAll() {
+            for task in [settle, capture, refresh, expiry] {
+                task?.cancel()
+            }
+            self = Tasks()
+        }
+    }
+
     private static let sessionStartSettleNanoseconds: UInt64 = 250_000_000
 
     private static let permissionMissingReason =
@@ -54,11 +63,11 @@ final class VisualContextCoordinator {
         idlePauseSeconds: TimeInterval = 15,
         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
-        self.idlePauseSeconds = idlePauseSeconds
         self.screenshotContextGenerator = screenshotContextGenerator
         self.screenRecordingPermissionProvider = screenRecordingPermissionProvider
         self.refreshIntervalNanoseconds = refreshIntervalNanoseconds
-        self.excerptLifetimeNanoseconds = excerptLifetimeNanoseconds
+        self.excerptLifetimeSeconds = Double(excerptLifetimeNanoseconds) / 1_000_000_000
+        self.idlePauseSeconds = idlePauseSeconds
         self.now = now
     }
 
@@ -75,75 +84,50 @@ final class VisualContextCoordinator {
         configuration: VisualContextConfiguration = .default
     ) {
         guard !snapshotContext.isSecure else {
-            cancel(resetState: true)
+            cancel()
             return
         }
         if self.configuration != configuration {
-            cancel(resetState: true)
+            cancel()
             self.configuration = configuration
         }
         // Surface facts can change even when an app reuses its composer and AX handle. Drop the
         // old excerpt synchronously; the settle delay below must never expose another chat's text.
-        if let previous = activeSessionIdentity ?? pendingStartContext?.sessionIdentity,
-           previous != snapshotContext.sessionIdentity {
-            cancel(resetState: true)
+        if let previous = phase.surface, !snapshotContext.sessionIdentity.continues(previous) {
+            cancel()
         }
         // Coalesce repeated calls for the same field (active or already pending) so a flapping focus
         // can't restart the pipeline. The decision is pure so the invariants stay unit-testable.
-        let incoming = VisualContextFieldIdentity(
-            elementIdentifier: snapshotContext.elementIdentifier,
-            focusChangeSequence: snapshotContext.focusChangeSequence
-        )
         let decision = VisualContextStartCoalescer.decide(
-            incoming: incoming,
-            active: activeAugmentationSession.map {
-                VisualContextFieldIdentity(elementIdentifier: $0.elementIdentifier, focusChangeSequence: $0.focusChangeSequence)
-            },
-            activeIsBlockedOnScreenRecording: activeIsBlockedOnScreenRecording,
+            incoming: snapshotContext.identity,
+            active: phase.session?.field,
+            activeIsBlockedOnScreenRecording: phase.isBlockedOnPermission,
             hasScreenRecordingPermission: screenRecordingPermissionProvider(),
-            pending: pendingStartContext.map {
-                VisualContextFieldIdentity(elementIdentifier: $0.elementIdentifier, focusChangeSequence: $0.focusChangeSequence)
-            }
+            pending: phase.settlingField
         )
 
-        switch decision {
-        case .ignore:
+        guard decision == .start else {
             return
-        case .recoverPermissionThenStart:
-            cancel(resetState: true)
-        case .start:
-            break
         }
 
         // Debounce the expensive screenshot -> OCR -> cleanup pipeline. Chromium/Electron apps
         // flap the focused AX element (lose and re-acquire it), calling this repeatedly with a
         // churning focusChangeSequence. Coalescing (above) plus a short settle window runs the
         // pipeline once focus is stable instead of once per flap — the retrigger storm in #280.
-        cancel(resetState: true)
+        cancel()
         scheduleSessionStart(for: snapshotContext)
-    }
-
-    /// Whether the active session is currently parked on missing Screen Recording permission, so a
-    /// permission grant for the same field should restart it rather than be ignored as a duplicate.
-    private var activeIsBlockedOnScreenRecording: Bool {
-        guard let activeAugmentationSession,
-            case .unavailable(let reason) = activeAugmentationSession.status else {
-            return false
-        }
-        return reason.localizedCaseInsensitiveContains("Screen Recording")
     }
 
     /// Arms a debounced session start. Repeated calls for a churning focus replace the pending
     /// timer, so only the final settled field actually launches the capture pipeline.
     private func scheduleSessionStart(for snapshotContext: FocusedInputSnapshot) {
-        pendingStartContext = snapshotContext
-        pendingStartTask = Task { [weak self] in
+        phase = .settling(field: snapshotContext.identity, surface: snapshotContext.sessionIdentity)
+        tasks.settle = Task { [weak self] in
             try? await Task.sleep(nanoseconds: Self.sessionStartSettleNanoseconds)
             guard !Task.isCancelled, let self else {
                 return
             }
-            self.pendingStartTask = nil
-            self.pendingStartContext = nil
+            self.tasks.settle = nil
             self.launchSession(for: snapshotContext)
         }
     }
@@ -152,24 +136,14 @@ final class VisualContextCoordinator {
     private func launchSession(for snapshotContext: FocusedInputSnapshot) {
         CotabbyLogger.app.debug("Starting visual context session for element \(snapshotContext.elementIdentifier)")
         let hasPermission = screenRecordingPermissionProvider()
-        let initialStatus: VisualContextStatus =
-            hasPermission
-            ? .capturing
-            : .unavailable(Self.permissionMissingReason)
-        let session = FocusedInputAugmentationSession(
-            sessionID: UUID(),
-            elementIdentifier: snapshotContext.elementIdentifier,
-            focusChangeSequence: snapshotContext.focusChangeSequence,
-            status: initialStatus,
-            excerpt: nil
+        let session = VisualContextSession(
+            id: UUID(),
+            field: snapshotContext.identity,
+            surface: snapshotContext.sessionIdentity
         )
-
-        activeAugmentationSession = session
-        activeSessionIdentity = snapshotContext.sessionIdentity
-        latestExcerpt = nil
+        phase.launch(session, hasPermission: hasPermission, permissionMissingReason: Self.permissionMissingReason)
         lastActivityAt = now()
         refreshPausedSessionID = nil
-        status = initialStatus
         publishState()
 
         guard hasPermission else {
@@ -179,24 +153,22 @@ final class VisualContextCoordinator {
         var captureContext = snapshotContext
         if let provider = refreshContextProvider {
             let currentContext = provider()
-            guard !Task.isCancelled, activeAugmentationSession?.sessionID == session.sessionID else { return }
-            guard screenRecordingPermissionProvider(), let currentContext,
-                  currentContext.identity == snapshotContext.identity,
-                  currentContext.sessionIdentity == snapshotContext.sessionIdentity, !currentContext.isSecure else {
-                cancel(resetState: true)
+            guard !Task.isCancelled, phase.session?.id == session.id else { return }
+            guard let continuing = continuingContext(currentContext, field: session.field, surface: session.surface) else {
+                cancel()
                 return
             }
-            captureContext = currentContext
+            captureContext = continuing
         }
         capture(context: captureContext, session: session)
     }
 
     /// Keep the last ready excerpt usable during refresh. Capture and OCR never gate generation;
     /// only a completed, still-current result can replace the context used by subsequent requests.
-    private func capture(context snapshotContext: FocusedInputSnapshot, session: FocusedInputAugmentationSession) {
+    private func capture(context snapshotContext: FocusedInputSnapshot, session: VisualContextSession) {
         // Age starts before capture, not after OCR: a slow result cannot renew old pixels.
         let capturedAt = now()
-        visualContextTask = Task { [weak self] in
+        tasks.capture = Task { [weak self] in
             guard let self else {
                 return
             }
@@ -206,42 +178,49 @@ final class VisualContextCoordinator {
                     for: snapshotContext,
                     configuration: configuration,
                     onStatusChange: { [weak self] status in
-                        self?.setStatus(status, for: session.sessionID)
+                        self?.reportCaptureProgress(status, for: session.id)
                     }
                 )
                 guard !Task.isCancelled else {
                     return
                 }
+                // The field's text on both sides of the screenshot: an accept can land after the
+                // read above and before the pixels are taken, and its words must still read as the
+                // user's own edit rather than new screen text.
+                var fieldTexts = [snapshotContext.precedingText + snapshotContext.trailingText]
                 if let provider = refreshContextProvider {
                     let liveContext = provider()
-                    guard activeAugmentationSession?.sessionID == session.sessionID else { return }
-                    guard screenRecordingPermissionProvider(), liveContext?.identity == snapshotContext.identity,
-                          liveContext?.sessionIdentity == snapshotContext.sessionIdentity,
-                          liveContext?.isSecure == false else {
-                        cancel(resetState: true)
+                    guard phase.session?.id == session.id else { return }
+                    guard let continuing = continuingContext(
+                        liveContext, field: snapshotContext.identity, surface: snapshotContext.sessionIdentity
+                    ) else {
+                        cancel()
                         return
                     }
+                    fieldTexts.append(continuing.precedingText + continuing.trailingText)
                 }
 
                 applyExcerpt(
                     excerpt,
-                    for: session.sessionID,
+                    for: session.id,
                     identity: snapshotContext.identity,
-                    capturedAt: capturedAt
+                    capturedAt: capturedAt,
+                    fieldTexts: fieldTexts
                 )
+                phase.learnSurfaceFacts(from: snapshotContext.sessionIdentity, captured: excerpt, sessionID: session.id)
             } catch is CancellationError {
                 CotabbyLogger.app.debug("Visual context generation cancelled")
                 return
             } catch let error as ScreenshotContextGenerationError {
                 CotabbyLogger.app.warning("Visual context generation error: \(error.localizedDescription)")
-                setStatus(errorStatus(for: error), for: session.sessionID)
+                reportCaptureError(error, for: session.id)
             } catch {
                 CotabbyLogger.app.error("Visual context generation failed: \(error.localizedDescription)")
-                setStatus(.failed(error.localizedDescription), for: session.sessionID)
+                didChangePhase(phase.markFailed(reason: error.localizedDescription, sessionID: session.id))
             }
-            guard !Task.isCancelled, activeAugmentationSession?.sessionID == session.sessionID else { return }
-            visualContextTask = nil
-            scheduleRefresh(sessionID: session.sessionID)
+            guard !Task.isCancelled, phase.session?.id == session.id else { return }
+            tasks.capture = nil
+            scheduleRefresh(sessionID: session.id)
         }
     }
 
@@ -255,99 +234,110 @@ final class VisualContextCoordinator {
     private func scheduleRefresh(sessionID: UUID, delayNanoseconds: UInt64? = nil) {
         guard refreshContextProvider != nil else { return }
         let delay = delayNanoseconds ?? refreshIntervalNanoseconds
-        refreshTask = Task { [weak self] in
+        tasks.refresh = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: delay) } catch { return }
             guard let self, !Task.isCancelled,
-                  let session = self.activeAugmentationSession, session.sessionID == sessionID else { return }
+                  self.phase.session?.id == sessionID else { return }
             if self.now() - self.lastActivityAt >= self.idlePauseSeconds {
                 self.refreshPausedSessionID = sessionID
-                self.refreshTask = nil
+                self.tasks.refresh = nil
                 return
             }
             let liveContext = self.refreshContextProvider?()
             // Refreshing AX can synchronously publish a different field and start its session.
-            // Never cancel that replacement on behalf of this old timer.
-            guard self.activeAugmentationSession?.sessionID == sessionID else { return }
-            guard self.screenRecordingPermissionProvider(),
-                  let context = liveContext,
-                  context.elementIdentifier == session.elementIdentifier,
-                  context.focusChangeSequence == session.focusChangeSequence,
-                  context.sessionIdentity == self.activeSessionIdentity,
-                  !context.isSecure else {
-                self.cancel(resetState: true)
+            // Never cancel that replacement on behalf of this old timer. The session is re-read
+            // here because a capture may have filled in surface facts since the timer was armed.
+            guard let session = self.phase.session, session.id == sessionID else { return }
+            guard let context = self.continuingContext(liveContext, field: session.field, surface: session.surface) else {
+                self.cancel()
                 return
             }
             self.capture(context: context, session: session)
         }
     }
 
-    /// Clears screenshot-derived context state and cancels any in-flight capture/OCR work.
-    /// `resetState` lets callers choose between:
-    /// 1. Fully returning the service to `.idle`
-    /// 2. Silently tearing down a prior session because a replacement session is about to start
-    func cancel(resetState: Bool) {
-        expiryTask?.cancel()
-        expiryTask = nil
-        excerptCapturedAt = nil
-        activeSessionIdentity = nil
-        refreshTask?.cancel()
-        refreshTask = nil
-        refreshPausedSessionID = nil
-        pendingStartTask?.cancel()
-        pendingStartTask = nil
-        pendingStartContext = nil
-        visualContextTask?.cancel()
-        visualContextTask = nil
-        activeAugmentationSession = nil
-        latestExcerpt = nil
-
-        if resetState {
-            status = .idle
-            publishState()
+    /// The freshly read focus when the session may keep capturing from it: Screen Recording is still
+    /// granted, and the same field on the same surface is focused and not secure. Nil ends the
+    /// session: without the permission nothing can be captured, and no other field may ever
+    /// receive this session's screen text.
+    private func continuingContext(
+        _ live: FocusedInputSnapshot?,
+        field: FocusedInputIdentity,
+        surface: FocusedInputSessionIdentity
+    ) -> FocusedInputSnapshot? {
+        guard screenRecordingPermissionProvider(), let live, live.identity == field,
+              live.sessionIdentity.continues(surface), !live.isSecure else {
+            return nil
         }
+        return live
+    }
+
+    /// Clears screenshot-derived context state, cancels any in-flight capture/OCR work, and
+    /// publishes `.idle`.
+    func cancel() {
+        tasks.cancelAll()
+        refreshPausedSessionID = nil
+        phase = .idle
+        publishState()
     }
 
     /// Returns the ready visual-context excerpt for the provided focused input, if the current
     /// visual-context session still belongs to that same field.
     func excerpt(for context: FocusedInputContext) -> String? {
         expireExcerptIfNeeded()
-        guard let activeAugmentationSession,
-            activeSessionIdentity == context.sessionIdentity,
-            activeAugmentationSession.elementIdentifier == context.elementIdentifier,
-            activeAugmentationSession.focusChangeSequence == context.focusChangeSequence,
-            activeAugmentationSession.status == .ready
+        // Exact identity here, unlike the session-keeping checks above. Those tolerate a surface
+        // fact the poll failed to read so a busy host does not cancel the capture; this call hands
+        // screen text to a prompt, and a chat switch that reuses the composer, frame and URL while
+        // its new title is momentarily unreadable would otherwise condition the new chat's request
+        // on the previous chat's excerpt. Withholding the excerpt for that one poll costs a request
+        // its screen context; the session and its capture survive for the next readable poll.
+        guard case .ready(let session, let excerpt, _) = phase,
+            session.surface == context.sessionIdentity,
+            session.field.elementIdentifier == context.elementIdentifier,
+            session.field.focusChangeSequence == context.focusChangeSequence
         else {
             return nil
         }
 
-        return activeAugmentationSession.excerpt?.text
+        return excerpt.text
     }
 
-    /// Updates only the current augmentation session so stale async screenshot work cannot mutate
-    /// the next field after focus changes.
-    private func setStatus(_ status: VisualContextStatus, for sessionID: UUID) {
-        guard activeAugmentationSession?.sessionID == sessionID else {
+    /// Forwards the generator's progress into the phase. Only the two in-flight stages are
+    /// meaningful here; outcomes arrive as a returned excerpt or a thrown error instead.
+    private func reportCaptureProgress(_ status: VisualContextStatus, for sessionID: UUID) {
+        let stage: VisualContextSessionPhase.CaptureStage
+        switch status {
+        case .capturing:
+            stage = .capturingScreen
+        case .extractingText:
+            stage = .extractingText
+        case .idle, .ready, .unavailable, .failed:
             return
         }
+        didChangePhase(phase.captureProgressed(to: stage, sessionID: sessionID))
+    }
 
-        if activeAugmentationSession?.excerpt != nil, status == .capturing || status == .extractingText {
+    private func reportCaptureError(_ error: ScreenshotContextGenerationError, for sessionID: UUID) {
+        switch error {
+        case .permissionMissing(let message):
+            didChangePhase(phase.markBlockedOnPermission(reason: message, sessionID: sessionID))
+        case .unavailable(let message):
+            didChangePhase(phase.markUnavailable(reason: message, sessionID: sessionID))
+        case .failed(let message):
+            didChangePhase(phase.markFailed(reason: message, sessionID: sessionID))
+        }
+    }
+
+    /// Follows up a phase transition that came from async screenshot work. `applied` is false when
+    /// the work belonged to a session that is no longer current, in which case nothing is published.
+    private func didChangePhase(_ applied: Bool) {
+        guard applied else {
             return
         }
-        // Failed/blank captures must not leave an old conversation masquerading as current context.
-        if case .unavailable = status {
-            activeAugmentationSession?.excerpt = nil
-            latestExcerpt = nil
-        } else if case .failed = status {
-            activeAugmentationSession?.excerpt = nil
-            latestExcerpt = nil
+        if phase.excerpt == nil {
+            tasks.expiry?.cancel()
+            tasks.expiry = nil
         }
-        if latestExcerpt == nil {
-            excerptCapturedAt = nil
-            expiryTask?.cancel()
-            expiryTask = nil
-        }
-        activeAugmentationSession?.status = status
-        self.status = status
         publishState()
     }
 
@@ -356,57 +346,76 @@ final class VisualContextCoordinator {
         _ excerpt: VisualContextExcerpt,
         for sessionID: UUID,
         identity: FocusedInputIdentity,
-        capturedAt: TimeInterval
+        capturedAt: TimeInterval,
+        fieldTexts: [String]
     ) {
-        guard activeAugmentationSession?.sessionID == sessionID,
-            activeAugmentationSession?.elementIdentifier == identity.elementIdentifier,
-            activeAugmentationSession?.focusChangeSequence == identity.focusChangeSequence
-        else {
+        guard let session = phase.session, session.id == sessionID, session.field == identity else {
             return
         }
 
-        guard now() - capturedAt < Double(excerptLifetimeNanoseconds) / 1_000_000_000 else {
-            setStatus(.unavailable("Screen context expired before recognition completed."), for: sessionID)
+        guard now() - capturedAt < excerptLifetimeSeconds else {
+            didChangePhase(
+                phase.markUnavailable(reason: "Screen context expired before recognition completed.", sessionID: sessionID)
+            )
             return
         }
 
-        let changed = activeAugmentationSession?.excerpt?.text != excerpt.text
-        activeAugmentationSession?.status = .ready
-        activeAugmentationSession?.excerpt = excerpt
-        status = .ready
-        latestExcerpt = excerpt.text
-        excerptCapturedAt = capturedAt
+        // OCR reads an unchanged screen a little differently on every refresh. When the new reading
+        // is the same screen as far as `VisualContextExcerptStability` can tell, keep the excerpt in
+        // use byte-identical: no navigation signal, and the llama prompt head (and its KV prefix)
+        // stays put. The kept text takes the new capture's age, since it still describes the screen.
+        let current = phase.excerpt
+        let adopted: VisualContextExcerpt
+        if let current, !VisualContextExcerptStability.isMaterialChange(from: current.text, to: excerpt.text) {
+            adopted = current
+            if current.text != excerpt.text {
+                CotabbyLogger.app.debug("Visual context refresh kept the current excerpt; only OCR jitter changed")
+            }
+        } else {
+            adopted = excerpt
+        }
+        let changed = current?.text != adopted.text
+        // A material change is reported as possible navigation so the coordinator retires the
+        // visible tail, but only when it shows text the old screen and the field's own text do not
+        // account for: accepted words landing on screen are not navigation, and reporting them
+        // replaced the suggestion mid-accept whenever the user paused between Tabs. An edit cannot
+        // hide a navigation that brings lines of its own. The excerpt is stored either way, so the
+        // next request uses it. A first excerpt is always reported: it is new context, not a
+        // comparison.
+        let isNavigation = changed && (current.map {
+            OCRTextHygiene.showsUnexplainedText(adopted.text, previous: $0.text, fieldTexts: fieldTexts)
+        } ?? true)
+        guard phase.adopt(adopted, capturedAt: capturedAt, sessionID: sessionID) else {
+            return
+        }
         scheduleExpiry(sessionID: sessionID, capturedAt: capturedAt)
-        CotabbyLogger.app.debug("Visual context ready: \(excerpt.text.count) chars")
+        CotabbyLogger.app.debug("Visual context ready: \(adopted.text.count) chars")
         publishState()
-        if changed { onInjectedContextReady?(identity) }
+        if isNavigation {
+            onInjectedContextReady?(identity)
+        } else if changed {
+            CotabbyLogger.app.debug("Visual context changed only by the field's own text or OCR noise; not navigation")
+        }
     }
 
     /// Timer-driven expiry updates the UI and request-driven expiry covers a delayed timer. Both
     /// use monotonic uptime so changing the system clock cannot extend an excerpt's lifetime.
     private func expireExcerptIfNeeded() {
-        guard let capturedAt = excerptCapturedAt, let session = activeAugmentationSession,
-              now() - capturedAt >= Double(excerptLifetimeNanoseconds) / 1_000_000_000 else { return }
-        setStatus(.unavailable("Screen context expired; waiting for a fresh capture."), for: session.sessionID)
+        guard let capturedAt = phase.excerptCapturedAt, let session = phase.session,
+              now() - capturedAt >= excerptLifetimeSeconds else { return }
+        didChangePhase(
+            phase.markUnavailable(reason: "Screen context expired; waiting for a fresh capture.", sessionID: session.id)
+        )
     }
 
     private func scheduleExpiry(sessionID: UUID, capturedAt: TimeInterval) {
-        expiryTask?.cancel()
-        let remaining = max(0, Double(excerptLifetimeNanoseconds) / 1_000_000_000 - (now() - capturedAt))
-        expiryTask = Task { [weak self] in
+        tasks.expiry?.cancel()
+        let remaining = max(0, excerptLifetimeSeconds - (now() - capturedAt))
+        tasks.expiry = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) } catch { return }
-            guard let self, self.activeAugmentationSession?.sessionID == sessionID,
-                  self.excerptCapturedAt == capturedAt else { return }
+            guard let self, self.phase.session?.id == sessionID,
+                  self.phase.excerptCapturedAt == capturedAt else { return }
             self.expireExcerptIfNeeded()
-        }
-    }
-
-    private func errorStatus(for error: ScreenshotContextGenerationError) -> VisualContextStatus {
-        switch error {
-        case .unavailable(let message):
-            return .unavailable(message)
-        case .failed(let message):
-            return .failed(message)
         }
     }
 
@@ -422,7 +431,7 @@ extension VisualContextCoordinator: VisualContextCoordinating {
         lastActivityAt = now()
         guard let paused = refreshPausedSessionID else { return }
         refreshPausedSessionID = nil
-        guard activeAugmentationSession?.sessionID == paused, visualContextTask == nil else { return }
+        guard phase.session?.id == paused, tasks.capture == nil else { return }
         scheduleRefresh(sessionID: paused, delayNanoseconds: 0)
     }
 }

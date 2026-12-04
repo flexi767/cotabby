@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import XCTest
 @testable import Cotabby
@@ -57,7 +58,7 @@ final class SuggestionCoordinatorInputTests: SuggestionCoordinatorRigTestCase {
     func test_emojiCaptureStandsTheSuggestionPipelineDown() {
         let rig = retained(makeCoordinatorRig())
         startVisibleSession(in: rig)
-        rig.coordinator.emojiInputObserver = { _ in true }
+        rig.coordinator.inlineCommandObserver = { _ in true }
 
         let consumed = rig.coordinator.handleInputEvent(CotabbyTestFixtures.inputEvent(kind: .textMutation, characters: ":"))
 
@@ -84,7 +85,7 @@ final class SuggestionCoordinatorInputTests: SuggestionCoordinatorRigTestCase {
             "world",
             "A matching keystroke advances, never kills"
         )
-        XCTAssertEqual(rig.coordinator.state, .ready(text: "world", latency: 0.05))
+        XCTAssertEqual(rig.coordinator.state, .ready)
     }
 
     func test_divergentTypingInvalidatesAndReschedules() async {
@@ -102,7 +103,7 @@ final class SuggestionCoordinatorInputTests: SuggestionCoordinatorRigTestCase {
 
         // The reschedule waits for the host to publish the keystroke; simulate the publish by
         // changing the live preceding text so the poll's change gate fires.
-        setFocusedInput(CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Hellox"), in: rig)
+        rig.setFocusedInput(CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Hellox"))
         await waitUntil("Divergent typing never rescheduled generation") {
             rig.coordinator.state == .debouncing || rig.engine.requests.count == 1
         }
@@ -209,7 +210,7 @@ final class SuggestionCoordinatorInputTests: SuggestionCoordinatorRigTestCase {
         XCTAssertFalse(consumed)
         XCTAssertFalse(rig.coordinator.overlayState.isVisible)
 
-        setFocusedInput(CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Helloa"), in: rig)
+        rig.setFocusedInput(CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Helloa"))
         await waitUntil("Keystroke never rescheduled generation") {
             rig.coordinator.state == .debouncing || !rig.engine.requests.isEmpty
         }
@@ -329,7 +330,7 @@ final class SuggestionCoordinatorInputTests: SuggestionCoordinatorRigTestCase {
         rig.coordinator.handleFocusSnapshotChange(rig.focusProvider.snapshot)
 
         XCTAssertEqual(rig.coordinator.state, .disabled("Cotabby is disabled in TestApp."))
-        XCTAssertTrue(rig.visualContext.cancelCalls.isEmpty, "Focus-level disables are transient; keep the OCR session")
+        XCTAssertEqual(rig.visualContext.cancelCount, 0, "Focus-level disables are transient; keep the OCR session")
     }
 
     func test_handleSupportedSnapshot_recoversFromDisabledAndClearsOnFieldChange() async {
@@ -343,12 +344,7 @@ final class SuggestionCoordinatorInputTests: SuggestionCoordinatorRigTestCase {
             processIdentifier: 456,
             precedingText: "Hi"
         )
-        let otherFocus = FocusSnapshot(
-            applicationName: otherApp.applicationName,
-            bundleIdentifier: otherApp.bundleIdentifier,
-            capability: .supported,
-            context: otherApp
-        )
+        let otherFocus = CotabbyTestFixtures.focusSnapshot(for: otherApp)
         rig.coordinator.handleSupportedSnapshot(otherFocus)
 
         XCTAssertEqual(rig.coordinator.state, .idle)
@@ -360,6 +356,72 @@ final class SuggestionCoordinatorInputTests: SuggestionCoordinatorRigTestCase {
             !rig.engine.prewarmedRequests.isEmpty
         }
         XCTAssertEqual(rig.engine.prewarmedRequests.first?.generation, 0)
+    }
+
+    /// The focus prefill is only reusable if the first real request renders the same prompt bytes,
+    /// so the prewarm must carry the same pinned clipboard context a prediction would.
+    func test_fieldSwitchPrewarmIncludesPinnedClipboardContext() async {
+        let rig = retained(makeCoordinatorRig())
+        _ = rig.interactionState.materializeContext(from: rig.focusProvider.snapshot.context!)
+        rig.clipboardFilter.filtered = "Quarterly numbers attached"
+
+        let otherApp = CotabbyTestFixtures.focusedInputSnapshot(processIdentifier: 456, precedingText: "Hi")
+        rig.coordinator.handleSupportedSnapshot(CotabbyTestFixtures.focusSnapshot(for: otherApp))
+
+        await waitUntil("Engine was never prewarmed for the new field") {
+            !rig.engine.prewarmedRequests.isEmpty
+        }
+        XCTAssertEqual(rig.engine.prewarmedRequests.first?.clipboardContext, "Quarterly numbers attached")
+    }
+
+    // MARK: - Keystroke-time speculation
+
+    /// A plain typed character starts generating at once against the text the host is about to
+    /// publish; the host-publish poll only validates it.
+    func test_typedCharacterStartsSpeculativeGenerationBeforeHostPublish() async {
+        let rig = retained(makeCoordinatorRig(
+            snapshot: CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Thanks for the quick rep")
+        ))
+        _ = rig.coordinator.handleInputEvent(
+            CapturedInputEvent(kind: .textMutation, keyCode: 37, characters: "l", flags: [])
+        )
+
+        XCTAssertEqual(rig.coordinator.speculativeBet.expected?.precedingText, "Thanks for the quick repl")
+        XCTAssertEqual(rig.coordinator.state, .generating)
+        await waitUntil("The speculative request never reached the engine") {
+            !rig.engine.requests.isEmpty
+        }
+        XCTAssertEqual(rig.engine.requests.first?.context.precedingText, "Thanks for the quick repl")
+    }
+
+    /// The speculated character follows Shift XOR Caps Lock for letters, and shifted symbols are
+    /// not guessed because their character depends on the keyboard layout.
+    func test_speculatedCharactersApplyShiftAndSkipShiftedSymbols() {
+        func event(_ characters: String, _ flags: CGEventFlags = []) -> CapturedInputEvent {
+            CapturedInputEvent(kind: .textMutation, keyCode: 1, characters: characters, flags: flags)
+        }
+        XCTAssertEqual(SuggestionCoordinator.speculatedCharacters(for: event("s")), "s")
+        XCTAssertEqual(SuggestionCoordinator.speculatedCharacters(for: event("s", .maskShift)), "S")
+        XCTAssertEqual(SuggestionCoordinator.speculatedCharacters(for: event("S", .maskShift)), "S")
+        XCTAssertEqual(SuggestionCoordinator.speculatedCharacters(for: event("s", .maskAlphaShift)), "S")
+        XCTAssertEqual(SuggestionCoordinator.speculatedCharacters(for: event("s", [.maskShift, .maskAlphaShift])), "s")
+        XCTAssertEqual(SuggestionCoordinator.speculatedCharacters(for: event(",")), ",")
+        XCTAssertNil(SuggestionCoordinator.speculatedCharacters(for: event("/", .maskShift)))
+        XCTAssertNil(SuggestionCoordinator.speculatedCharacters(for: event("ab")))
+    }
+
+    /// Deletions, multi-character input, and the speculation kill switch keep the ordinary
+    /// publish-gated request.
+    func test_typedSpeculationSkipsDeletionsAndHonorsKillSwitch() {
+        let rig = retained(makeCoordinatorRig(
+            snapshot: CotabbyTestFixtures.focusedInputSnapshot(precedingText: "Thanks for the quick rep")
+        ))
+        _ = rig.coordinator.handleInputEvent(CapturedInputEvent(kind: .textMutation, keyCode: 51, characters: "", flags: []))
+        XCTAssertNil(rig.coordinator.speculativeBet.expected, "Backspace has no character to speculate with")
+
+        rig.coordinator.userDefaults.set(true, forKey: SuggestionCoordinator.speculativePrefetchDisabledDefaultsKey)
+        _ = rig.coordinator.handleInputEvent(CapturedInputEvent(kind: .textMutation, keyCode: 37, characters: "l", flags: []))
+        XCTAssertNil(rig.coordinator.speculativeBet.expected, "The kill switch must skip typing speculation")
     }
 
     func test_handleSupportedSnapshot_withoutContextDisablesOutright() {
@@ -374,7 +436,7 @@ final class SuggestionCoordinatorInputTests: SuggestionCoordinatorRigTestCase {
         rig.coordinator.handleSupportedSnapshot(bareSnapshot)
 
         XCTAssertEqual(rig.coordinator.state, .disabled("No focused text input."))
-        XCTAssertEqual(rig.visualContext.cancelCalls, [true])
+        XCTAssertEqual(rig.visualContext.cancelCount, 1)
     }
 
     func test_handleSupportedSnapshot_withActiveSessionReconcilesInsteadOfClearing() {
@@ -403,20 +465,20 @@ final class SuggestionCoordinatorInputTests: SuggestionCoordinatorRigTestCase {
 
     // MARK: - Permission changes
 
-    func test_inputMonitoringPublisher_disablesOnRevokeAndRecoversOnGrant() {
+    func test_accessibilityPublisher_disablesOnRevokeAndRecoversOnGrant() {
         let rig = retained(makeCoordinatorRig())
 
-        rig.permissionProvider.inputMonitoringGranted = false
-        rig.permissionProvider.inputSubject.send(false)
+        rig.permissionProvider.accessibilityGranted = false
+        rig.permissionProvider.accessibilitySubject.send(false)
 
         XCTAssertEqual(
             rig.coordinator.state,
-            .disabled("Input Monitoring permission is required before Cotabby can react to typing.")
+            .disabled("Accessibility permission is required before Cotabby can react to typing.")
         )
-        XCTAssertEqual(rig.visualContext.cancelCalls, [true])
+        XCTAssertEqual(rig.visualContext.cancelCount, 1)
 
-        rig.permissionProvider.inputMonitoringGranted = true
-        rig.permissionProvider.inputSubject.send(true)
+        rig.permissionProvider.accessibilityGranted = true
+        rig.permissionProvider.accessibilitySubject.send(true)
 
         XCTAssertEqual(rig.coordinator.state, .idle)
         XCTAssertEqual(rig.visualContext.startedSessions.count, 1, "Granting restarts capture for the focused field")
@@ -428,7 +490,7 @@ final class SuggestionCoordinatorInputTests: SuggestionCoordinatorRigTestCase {
 
         rig.coordinator.handlePermissionChange()
 
-        XCTAssertEqual(rig.visualContext.cancelCalls, [true])
+        XCTAssertEqual(rig.visualContext.cancelCount, 1)
     }
 
     // MARK: - Low Power Mode changes
@@ -439,7 +501,7 @@ final class SuggestionCoordinatorInputTests: SuggestionCoordinatorRigTestCase {
         rig.lowPowerModeProvider.setLowPowerModeEnabled(true)
 
         XCTAssertEqual(rig.coordinator.state, .disabled("Cotabby is paused because Low Power Mode is on."))
-        XCTAssertEqual(rig.visualContext.cancelCalls, [true])
+        XCTAssertEqual(rig.visualContext.cancelCount, 1)
     }
 
     func test_lowPowerModePublisher_leavesPipelineRunningWhenAutoDisableOptedOut() {
@@ -465,14 +527,14 @@ final class SuggestionCoordinatorInputTests: SuggestionCoordinatorRigTestCase {
     func test_suppressedSyntheticInputLeavesTheLiveSessionUntouched() {
         let rig = retained(makeCoordinatorRig())
         startVisibleSession(in: rig)
-        rig.coordinator.state = .ready(text: " world", latency: 0.05)
+        rig.coordinator.state = .ready
         let workID = rig.coordinator.currentWorkID
 
         // Cotabby's own synthetic keystrokes echo through the monitor; they are observed, never
         // treated as user typing that would invalidate the tail.
         rig.inputMonitor.onSuppressedSyntheticInput?()
 
-        XCTAssertEqual(rig.coordinator.state, .ready(text: " world", latency: 0.05))
+        XCTAssertEqual(rig.coordinator.state, .ready)
         XCTAssertEqual(rig.interactionState.activeSession?.remainingText, " world")
         XCTAssertTrue(rig.coordinator.overlayState.isVisible)
         XCTAssertEqual(rig.coordinator.currentWorkID, workID)
@@ -486,12 +548,7 @@ final class SuggestionCoordinatorInputTests: SuggestionCoordinatorRigTestCase {
             precedingText: precedingText,
             hostMarkedTextRange: marked
         )
-        return FocusSnapshot(
-            applicationName: context.applicationName,
-            bundleIdentifier: context.bundleIdentifier,
-            capability: .supported,
-            context: context
-        )
+        return CotabbyTestFixtures.focusSnapshot(for: context)
     }
 
     func test_hostMarkedText_hidesTheGhostButKeepsTheSessionThenRestoresIt() {

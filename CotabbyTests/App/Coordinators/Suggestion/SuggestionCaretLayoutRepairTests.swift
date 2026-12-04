@@ -25,7 +25,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
             precedingText: "Hello"
         )
 
-        let anchor = SuggestionCoordinator.layoutRepairedAnchor(
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
             for: context,
             fallbackRect: fallbackRect,
             pendingInsertion: "",
@@ -38,6 +38,43 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
         guard case .estimate = anchor.outcome else {
             return XCTFail("Expected an estimate outcome, got \(String(describing: anchor.outcome))")
         }
+    }
+
+    /// The Claude desktop textarea from 2026-10-03: AX offers only the field frame (Cocoa
+    /// 400,104 690x114 for a 218 top) and nothing about its padding, so the substituted estimate's
+    /// line comes from the default top inset and is flagged for the card to stay below the field.
+    func test_layoutRepair_substitutedEstimateFromDefaultInsetsIsFlaggedVerticallyUncalibrated() {
+        let context = CotabbyTestFixtures.focusedInputContext(
+            inputFrameRect: CGRect(x: 400, y: 104, width: 690, height: 114),
+            caretQuality: .estimated,
+            precedingText: "The whole",
+            isWebContentField: true
+        )
+
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
+            for: context, fallbackRect: fallbackRect, pendingInsertion: "", isRightToLeft: false
+        )
+
+        XCTAssertEqual(anchor.quality, .layoutEstimated)
+        XCTAssertTrue(anchor.isCaretLineVerticallyUncalibrated)
+    }
+
+    /// The same field with its text block's top measured places a calibrated line.
+    func test_layoutRepair_measuredTopLeavesTheEstimateCalibrated() {
+        let context = CotabbyTestFixtures.focusedInputContext(
+            inputFrameRect: CGRect(x: 400, y: 104, width: 690, height: 114),
+            caretQuality: .estimated,
+            observedContentEdges: ObservedContentEdges(leftX: 414, topY: 202),
+            precedingText: "The whole",
+            isWebContentField: true
+        )
+
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
+            for: context, fallbackRect: fallbackRect, pendingInsertion: "", isRightToLeft: false
+        )
+
+        XCTAssertEqual(anchor.quality, .layoutEstimated)
+        XCTAssertFalse(anchor.isCaretLineVerticallyUncalibrated)
     }
 
     func test_layoutRepair_wrappedRunLaysTheParagraphOutInsideItsOwnFrame() {
@@ -60,7 +97,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
             isWebContentField: true
         )
 
-        let anchor = SuggestionCoordinator.layoutRepairedAnchor(
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
             for: context, fallbackRect: context.caretRect, pendingInsertion: "", isRightToLeft: false
         )
 
@@ -94,7 +131,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
             isWebContentField: true
         )
 
-        let anchor = SuggestionCoordinator.layoutRepairedAnchor(
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
             for: context, fallbackRect: caret, pendingInsertion: "", isRightToLeft: false
         )
 
@@ -108,7 +145,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
         // to rescue the AXFrame fallback.
         let context = CotabbyTestFixtures.focusedInputContext(caretQuality: .exact)
 
-        let anchor = SuggestionCoordinator.layoutRepairedAnchor(
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
             for: context,
             fallbackRect: fallbackRect,
             pendingInsertion: "",
@@ -128,7 +165,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
             precedingText: "column\tvalue"
         )
 
-        let anchor = SuggestionCoordinator.layoutRepairedAnchor(
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
             for: context,
             fallbackRect: fallbackRect,
             pendingInsertion: "",
@@ -145,7 +182,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
         // so wrap/Y math would be computed against a mid-document offset.
         let cappedPrefix = String(
             repeating: "a",
-            count: FocusSnapshotResolver.focusedTextContextWindowUTF16
+            count: FocusedInputSnapshot.textWindowUTF16
         )
         let context = CotabbyTestFixtures.focusedInputContext(
             inputFrameRect: CGRect(x: 0, y: 0, width: 600, height: 400),
@@ -153,7 +190,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
             precedingText: cappedPrefix
         )
 
-        let anchor = SuggestionCoordinator.layoutRepairedAnchor(
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
             for: context,
             fallbackRect: fallbackRect,
             pendingInsertion: "",
@@ -179,7 +216,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
             isWebContentField: true
         )
 
-        let anchor = SuggestionCoordinator.layoutRepairedAnchor(
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
             for: context,
             fallbackRect: axRect,
             pendingInsertion: "",
@@ -207,7 +244,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
             isWebContentField: true
         )
 
-        let anchor = SuggestionCoordinator.layoutRepairedAnchor(
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
             for: context,
             fallbackRect: axRect,
             pendingInsertion: "",
@@ -242,7 +279,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
             isWebContentField: false
         )
 
-        let anchor = SuggestionCoordinator.layoutRepairedAnchor(
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
             for: context,
             fallbackRect: axRect,
             pendingInsertion: "",
@@ -267,7 +304,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
             isWebContentField: false
         )
 
-        let anchor = SuggestionCoordinator.layoutRepairedAnchor(
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
             for: context,
             fallbackRect: fallbackRect,
             pendingInsertion: "",
@@ -296,7 +333,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
             isWebContentField: true
         )
 
-        let anchor = SuggestionCoordinator.layoutRepairedAnchor(
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
             for: context,
             fallbackRect: axRect,
             pendingInsertion: "",
@@ -325,7 +362,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
             isWebContentField: true
         )
 
-        let anchor = SuggestionCoordinator.layoutRepairedAnchor(
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
             for: context,
             fallbackRect: axRect,
             pendingInsertion: "",
@@ -355,7 +392,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
             isWebContentField: true
         )
 
-        let anchor = SuggestionCoordinator.layoutRepairedAnchor(
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
             for: context,
             fallbackRect: axRect,
             pendingInsertion: "",
@@ -376,7 +413,7 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
             isWebContentField: true
         )
 
-        let anchor = SuggestionCoordinator.layoutRepairedAnchor(
+        let anchor = CaretLayoutRepair.layoutRepairedAnchor(
             for: context,
             fallbackRect: axRect,
             pendingInsertion: "",
@@ -398,13 +435,13 @@ final class SuggestionCaretLayoutRepairTests: XCTestCase {
             precedingText: "Hello"
         )
 
-        let without = SuggestionCoordinator.layoutRepairedAnchor(
+        let without = CaretLayoutRepair.layoutRepairedAnchor(
             for: context,
             fallbackRect: fallbackRect,
             pendingInsertion: "",
             isRightToLeft: false
         )
-        let with = SuggestionCoordinator.layoutRepairedAnchor(
+        let with = CaretLayoutRepair.layoutRepairedAnchor(
             for: context,
             fallbackRect: fallbackRect,
             pendingInsertion: " world",

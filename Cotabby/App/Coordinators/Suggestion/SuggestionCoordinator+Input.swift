@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Logging
 
@@ -5,6 +6,9 @@ import Logging
 /// Focus, permission, and keyboard-event entry points for `SuggestionCoordinator`.
 /// This file answers: "what should happen when the environment changes or the user types?"
 extension SuggestionCoordinator {
+    /// Virtual key code of Tab (`kVK_Tab`).
+    static let tabKeyCode: CGKeyCode = 48
+
     // MARK: - Environment and Input Handling
 
     func handlePermissionChange() {
@@ -17,20 +21,10 @@ extension SuggestionCoordinator {
         // the permission off. Granting it falls through to the schedule path below, which restarts
         // capture via `handleSupportedSnapshot`.
         if !permissionManager.screenRecordingGranted {
-            visualContextCoordinator.cancel(resetState: true)
+            visualContextCoordinator.cancel()
         }
 
-        if SuggestionAvailabilityEvaluator.shouldSchedulePrediction(
-            globallyEnabled: settingsSnapshot.isGloballyEnabled,
-            temporarilyPaused: settingsSnapshot.isTemporarilyPaused,
-            isLowPowerModeActive: lowPowerModeProvider.isLowPowerModeEnabled,
-            isLowPowerModeAutoDisableEnabled: settingsSnapshot.isLowPowerModeAutoDisableEnabled,
-            disabledAppBundleIdentifiers: settingsSnapshot.disabledAppBundleIdentifiers,
-            disabledDomains: PerDomainDisableSettings.disabledDomains(),
-            suggestInIntegratedTerminals: settingsSnapshot.suggestInIntegratedTerminals,
-            inputMonitoringGranted: permissionManager.inputMonitoringGranted,
-            focusSnapshot: focusModel.snapshot
-        ) {
+        if currentDisabledReason(focusSnapshot: focusModel.snapshot) == nil {
             handleSupportedSnapshot(focusModel.snapshot)
         }
     }
@@ -40,17 +34,7 @@ extension SuggestionCoordinator {
         CotabbyLogger.suggestion.debug("Low Power Mode state changed, reconciling")
         reconcileWithCurrentEnvironment()
 
-        if SuggestionAvailabilityEvaluator.shouldSchedulePrediction(
-            globallyEnabled: settingsSnapshot.isGloballyEnabled,
-            temporarilyPaused: settingsSnapshot.isTemporarilyPaused,
-            isLowPowerModeActive: lowPowerModeProvider.isLowPowerModeEnabled,
-            isLowPowerModeAutoDisableEnabled: settingsSnapshot.isLowPowerModeAutoDisableEnabled,
-            disabledAppBundleIdentifiers: settingsSnapshot.disabledAppBundleIdentifiers,
-            disabledDomains: PerDomainDisableSettings.disabledDomains(),
-            suggestInIntegratedTerminals: settingsSnapshot.suggestInIntegratedTerminals,
-            inputMonitoringGranted: permissionManager.inputMonitoringGranted,
-            focusSnapshot: focusModel.snapshot
-        ) {
+        if currentDisabledReason(focusSnapshot: focusModel.snapshot) == nil {
             handleSupportedSnapshot(focusModel.snapshot)
         }
     }
@@ -98,27 +82,12 @@ extension SuggestionCoordinator {
         // temporarily disabled by transient field states (e.g., "text is selected"). The visual
         // service rejects secure fields. Skip capture when the subsystem is hard-disabled (globally off,
         // per-app disabled, terminal apps, or missing permissions) to avoid wasted compute.
-        if let context = snapshot.context,
-           SuggestionAvailabilityEvaluator.shouldCaptureVisualContext(
-               globallyEnabled: settingsSnapshot.isGloballyEnabled,
-               temporarilyPaused: settingsSnapshot.isTemporarilyPaused,
-               isLowPowerModeActive: lowPowerModeProvider.isLowPowerModeEnabled,
-               isLowPowerModeAutoDisableEnabled: settingsSnapshot.isLowPowerModeAutoDisableEnabled,
-               disabledAppBundleIdentifiers: settingsSnapshot.disabledAppBundleIdentifiers,
-               disabledDomains: PerDomainDisableSettings.disabledDomains(),
-               suggestInIntegratedTerminals: settingsSnapshot.suggestInIntegratedTerminals,
-               inputMonitoringGranted: permissionManager.inputMonitoringGranted,
-               screenRecordingGranted: permissionManager.screenRecordingGranted,
-               focusSnapshot: snapshot,
-               isFastModeEnabled: settingsSnapshot.isFastModeEnabled
-           ) {
-            visualContextCoordinator.startSessionIfNeeded(
-                for: context, configuration: .forEngine(settingsSnapshot.selectedEngine)
-            )
+        if let context = snapshot.context {
+            startVisualContextIfAllowed(for: context, focusSnapshot: snapshot)
         }
 
         if let disabledReason = currentDisabledReason(focusSnapshot: snapshot) {
-            disablePredictionsPreservingVisualContext(reason: disabledReason)
+            disablePredictions(reason: disabledReason, preservingVisualContext: true)
         } else {
             handleSupportedSnapshot(snapshot)
         }
@@ -147,27 +116,9 @@ extension SuggestionCoordinator {
         // Start capturing visual context for newly focused input. Gated like the focus-change path
         // (and skipped in fast mode) so this entry point never kicks off screenshot/OCR work that the
         // earlier `shouldCaptureVisualContext` check already declined.
-        if SuggestionAvailabilityEvaluator.shouldCaptureVisualContext(
-            globallyEnabled: settingsSnapshot.isGloballyEnabled,
-            temporarilyPaused: settingsSnapshot.isTemporarilyPaused,
-            isLowPowerModeActive: lowPowerModeProvider.isLowPowerModeEnabled,
-            isLowPowerModeAutoDisableEnabled: settingsSnapshot.isLowPowerModeAutoDisableEnabled,
-            disabledAppBundleIdentifiers: settingsSnapshot.disabledAppBundleIdentifiers,
-            disabledDomains: PerDomainDisableSettings.disabledDomains(),
-            suggestInIntegratedTerminals: settingsSnapshot.suggestInIntegratedTerminals,
-            inputMonitoringGranted: permissionManager.inputMonitoringGranted,
-            screenRecordingGranted: permissionManager.screenRecordingGranted,
-            focusSnapshot: snapshot,
-            isFastModeEnabled: settingsSnapshot.isFastModeEnabled
-        ) {
-            visualContextCoordinator.startSessionIfNeeded(
-                for: focusedContext, configuration: .forEngine(settingsSnapshot.selectedEngine)
-            )
-        }
+        startVisualContextIfAllowed(for: focusedContext, focusSnapshot: snapshot)
 
-        if case .disabled = state {
-            state = .idle
-        }
+        state.reenable()
 
         if interactionState.hasFocusedElementChanged(comparedTo: focusedContext) {
             // Resume lookahead only when the writing itself continues (an identity fact such as a
@@ -179,12 +130,8 @@ extension SuggestionCoordinator {
             } ?? false
             cancelPredictionWork()
             resetCachedGenerationContext()
-            clearSuggestion(clearDiagnostics: true)
-            suggestionAnchorCache = SuggestionAnchorCache()
-            clipboardPrefaceMemo = nil
-            _ = interactionState.materializeContext(from: focusedContext)
-            hideOverlay(reason: "Overlay hidden because the focused field changed.")
-            state = .idle
+            dropFieldScopedCaches()
+            retireSuggestion(reason: "Overlay hidden because the focused field changed.", clearDiagnostics: true)
             // Adopt the new field now. The comparison above reads the context the last generation
             // materialized, so without this every snapshot in the new process kept reading as a
             // field change and the cancel above killed each pending generation before it could
@@ -242,10 +189,18 @@ extension SuggestionCoordinator {
             // null the freshly primed session out from under us.
             await self.awaitCachedGenerationContextResetIfNeeded()
             let prewarmContext = FocusedInputContext(snapshot: rawContext, generation: 0)
+            // Build the prompt from the same context sources the first real request will read
+            // (`SuggestionCoordinator.buildRequest`): the pinned clipboard and any ready screen
+            // excerpt. The prefill is only worth its decode if the next request shares its bytes;
+            // leaving these out made the first request diverge right after the surface line and
+            // re-decode everything the prewarm had already paid for. The settings are the ones
+            // captured when the field was focused, which is why this does not call that builder.
             let request = SuggestionRequestFactory.buildRequest(
                 context: prewarmContext,
                 settings: settings,
                 configuration: configuration,
+                clipboardContext: self.pinnedClipboardContext(rawContext: rawContext),
+                visualContextSummary: self.screenExcerpt(for: prewarmContext),
                 phraseMemory: self.phraseMemoryStore.snapshot(),
                 keyboardLanguageCode: keyboardLanguageCode,
                 historyExamples: self.historyExamples(for: prewarmContext)
@@ -380,14 +335,16 @@ extension SuggestionCoordinator {
         // Give the emoji picker first look at every keystroke so it can drive its trigger state
         // machine. When a capture is involved, the picker owns the interaction: the suggestion
         // pipeline stands down and any lingering ghost text is cleared so it does not show behind the
-        // panel. Consumption still happens through the active tap's `emojiCaptureKeyDecider`.
-        if emojiInputObserver?(event) == true {
+        // panel. Consumption still happens through the active tap's `inlineCommandKeyDecider`.
+        if inlineCommandObserver?(event) == true {
             suggestionPresentationTiming.clear()
             if overlayState.isVisible || interactionState.activeSession != nil || preparedContinuation != nil || typingPrediction != nil {
                 cancelPredictionWork()
                 clearSuggestion(clearDiagnostics: true)
                 hideOverlay(reason: "Overlay hidden because the emoji picker is active.")
             }
+            // The picker owns input now; a deferred screen-context change must not predict under it.
+            settleDeferredScreenContextChange()
             return false
         }
 
@@ -417,7 +374,9 @@ extension SuggestionCoordinator {
         }
 
         if event.kind == .acceptance {
-            return acceptForWordAcceptKeyPress(isAutorepeat: event.isAutorepeat)
+            let isPlainTab = event.keyCode == Self.tabKeyCode
+                && ShortcutModifierMask(eventFlags: event.flags).isEmpty
+            return acceptForWordAcceptKeyPress(isAutorepeat: event.isAutorepeat, isPlainTab: isPlainTab)
         }
 
         // Anything between two Accept Word presses (typing, navigation, the full-accept key) means
@@ -449,11 +408,13 @@ extension SuggestionCoordinator {
             // Always kill pending work: a stale host-publish chain or debounce from the previous
             // keystroke must not fire a prediction this event meant to cancel.
             cancelPredictionWork()
+            // Nor may a deferred screen-context change: this input decides whether to predict.
+            settleDeferredScreenContextChange()
             if hasSuggestionArtifactsToClear {
                 clearSuggestion(clearDiagnostics: true)
                 hideOverlay(reason: SuggestionSessionReconciler.overlayHideReason(for: event))
             }
-            if !event.shouldSchedulePrediction, state != .idle {
+            if !event.shouldSchedulePrediction {
                 state = .idle
             }
         }
@@ -463,27 +424,39 @@ extension SuggestionCoordinator {
             // *before* the host app processes the keystroke, so a synchronous `refreshNow()` here
             // reads pre-keystroke text and feeds it into generation. The result is a suggestion
             // that looks like the typed character was ignored — see
-            // `schedulePredictionAfterHostPublishDelay` for the full rationale.
+            // `schedulePredictionAfterHostPublishDelay` for the full rationale. A plain typed
+            // character can still start generating now, against the text the host is about to
+            // publish; the poll then validates that bet instead of gating the request.
+            speculateOnTypedCharacter(event)
             schedulePredictionAfterHostPublishDelay()
         }
     }
 
-    /// Maximum wall time we'll wait for the host app to publish post-keystroke AX before giving
-    /// up and generating against whatever's there. Chosen empirically: long enough to cover
-    /// Chrome's slower contenteditable publish on a busy page, short enough that the user can
-    /// always type ahead without the rescheduled suggestion feeling stuck.
-    private static let hostPublishWaitCeilingMs = 400
+    /// Starts the keystroke-time speculative generation for a plain typed character. The base is
+    /// the last captured snapshot, extended by the letters a visible suggestion was typed through
+    /// (`session`), which the snapshot may not include yet. When it still misses an unpublished key,
+    /// the speculated text simply misses and the publish poll falls back to the ordinary request.
+    private func speculateOnTypedCharacter(_ event: CapturedInputEvent, after session: ActiveSuggestionSession? = nil) {
+        guard event.kind == .textMutation, let typed = Self.speculatedCharacters(for: event),
+              let raw = focusModel.snapshot.context else { return }
+        let typedThrough = session.flatMap { session -> String? in
+            guard session.baseContext.elementIdentifier == raw.elementIdentifier else { return nil }
+            return session.baseContext.precedingText + String(session.fullText.prefix(session.consumedCharacterCount))
+        }
+        dispatchSpeculativeTypingGeneration(rawContext: raw, typed: typed, knownPrecedingText: typedThrough)
+    }
 
-    /// Interval between AX polls while waiting for the host publish. Same order of magnitude as
-    /// the focus poll itself (default 80ms) but tighter so we catch the publish promptly without
-    /// burning CPU on AX queries that are themselves 5–15ms each.
-    private static let hostPublishPollIntervalMs = 30
-
-    /// First-retry interval after the immediate (elapsed 0) poll, which runs inside the keystroke's
-    /// own tap callback before the host has even processed the key and therefore always misses. A
-    /// short first retry catches fast-publishing native apps in ~10ms instead of making them wait a
-    /// full steady interval; slow Chromium hosts fall through to `hostPublishPollIntervalMs` below.
-    private static let hostPublishFirstPollIntervalMs = 10
+    /// The character the host will most likely insert for `event`, or nil when it cannot be told
+    /// from the event alone. A key event's Unicode string does not always carry Shift (synthetic
+    /// events report "s" for a shifted S), so a letter follows Shift XOR Caps Lock; uppercasing an
+    /// already-capital letter changes nothing. A shifted symbol depends on the keyboard layout
+    /// ("/" becomes "?" on US layouts), so it is left to the ordinary publish-gated request.
+    static func speculatedCharacters(for event: CapturedInputEvent) -> String? {
+        guard event.characters.count == 1, let character = event.characters.first else { return nil }
+        let shift = event.flags.contains(.maskShift)
+        guard character.isLetter else { return shift ? nil : event.characters }
+        return shift != event.flags.contains(.maskAlphaShift) ? event.characters.uppercased() : event.characters
+    }
 
     /// Schedules a fresh prediction once the host app has actually published the new
     /// contenteditable text to AX. The previous fix waited a fixed 150ms — see PR #376 — but the
@@ -493,16 +466,19 @@ extension SuggestionCoordinator {
     ///
     /// We now snapshot the AX state at keystroke time (focused element identity, preceding text,
     /// selection) and poll `focusModel` until the snapshot actually moves on. The poll is capped
-    /// at `hostPublishWaitCeilingMs` so a silent host can't hang the pipeline. Ordinary input can
-    /// fall back to the latest snapshot; correction callers require changed text and abandon the
-    /// refresh on timeout so stale AX cannot repeatedly correct the same word.
+    /// at `HostPublishPollSchedule.waitCeilingMilliseconds` so a silent host can't hang the
+    /// pipeline. Ordinary input can fall back to the latest snapshot; correction callers require
+    /// changed text and abandon the refresh on timeout so stale AX cannot repeatedly correct the
+    /// same word.
     /// `schedulePrediction()` internally `replaceDebouncedWork`s, so back-to-back keystrokes
-    /// still collapse cleanly. The `hostPublishPollGeneration` token adds the missing outer
-    /// coalescing layer: only the newest keystroke's polling chain may keep reading AX.
+    /// still collapse cleanly. Starting a poll retires the previous one, which adds the missing
+    /// outer coalescing layer: only the newest keystroke's polling chain may keep reading AX.
     func schedulePredictionAfterHostPublishDelay(requiresTextChange: Bool = false) {
-        hostPublishPollGeneration &+= 1
+        cancelHostPublishPoll()
         let pollGeneration = hostPublishPollGeneration
-        let baseline = focusModel.snapshot.context
+        let baseline = HostPublishBaseline(
+            snapshot: focusModel.snapshot.context, requiresTextChange: requiresTextChange
+        )
         // Anchor for folding the publish wait into the debounce: `schedulePrediction` subtracts
         // the wall time already spent waiting for AX from the configured debounce, so the debounce
         // window starts at the keystroke instead of stacking on top of the publish delay. Measured
@@ -514,40 +490,45 @@ extension SuggestionCoordinator {
         // almost always reads the pre-keystroke value while still paying the full AX cost. Start at
         // the first retry instead; this keeps fast native fields responsive and removes one
         // guaranteed-stale read from every keypress.
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + .milliseconds(Self.hostPublishFirstPollIntervalMs)
-        ) { [weak self] in
+        let firstInterval = HostPublishPollSchedule.firstIntervalMilliseconds
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(firstInterval)) { [weak self] in
             self?.pollForHostPublish(
-                baseline: HostPublishBaseline(
-                    precedingText: baseline?.precedingText,
-                    elementIdentifier: baseline?.elementIdentifier,
-                    selectionLocation: baseline?.selection.location,
-                    requiresTextChange: requiresTextChange,
-                    keystrokeUptimeNanoseconds: keystrokeUptimeNanoseconds
-                ),
+                baseline: baseline,
+                keystrokeUptimeNanoseconds: keystrokeUptimeNanoseconds,
                 pollGeneration: pollGeneration,
-                elapsedMs: Self.hostPublishFirstPollIntervalMs
+                elapsedMs: firstInterval
             )
         }
     }
 
-    /// The AX state captured at keystroke time, against which the host-publish poll detects "the
-    /// host has processed the key", plus the uptime anchor for folding the wait into the debounce.
-    private struct HostPublishBaseline {
-        let precedingText: String?
-        let elementIdentifier: String?
-        let selectionLocation: Int?
-        /// Correction must never run again against the same pre-replacement text on timeout.
-        /// Ordinary keystrokes retain their fallback for hosts that publish no observable change.
-        let requiresTextChange: Bool
-        let keystrokeUptimeNanoseconds: UInt64
+    /// Records why a publish did not match the speculated text, without logging either text: the
+    /// lengths, selections, and the first differing UTF-16 offset are enough to tell a lagging base
+    /// snapshot from a host transformation (smart punctuation, auto-pairing, a shifted key).
+    private func logSpeculationMiss(expected: FocusedInputContext, published: FocusedInputSnapshot) {
+        let lhs = Array(expected.precedingText.utf16), rhs = Array(published.precedingText.utf16)
+        let shared = zip(lhs, rhs).prefix { $0 == $1 }.count
+        CotabbyLogger.suggestion.debug(
+            "Speculation missed the published text",
+            metadata: [
+                "stage": .string("speculation-missed"),
+                "same_session": .stringConvertible(expected.sessionIdentity == published.sessionIdentity),
+                "expected_utf16": .stringConvertible(lhs.count),
+                "published_utf16": .stringConvertible(rhs.count),
+                "first_difference": .stringConvertible(shared),
+                "expected_selection": .stringConvertible(expected.selection.location),
+                "published_selection": .stringConvertible(published.selection.location),
+                "trailing_matches": .stringConvertible(expected.trailingText == published.trailingText)
+            ]
+        )
     }
 
     /// Drives the snapshot-changed gate. Reads the live focus snapshot, fires `schedulePrediction`
-    /// as soon as any of the captured baseline fields move on, and otherwise tail-calls itself
-    /// after `hostPublishPollIntervalMs` until the ceiling is hit.
+    /// as soon as the host has moved past the baseline, and otherwise calls itself again on the
+    /// `HostPublishPollSchedule` cadence until the ceiling is hit. `keystrokeUptimeNanoseconds` is
+    /// the anchor for folding the wait into the debounce.
     private func pollForHostPublish(
         baseline: HostPublishBaseline,
+        keystrokeUptimeNanoseconds: UInt64,
         pollGeneration: UInt64,
         elapsedMs: Int
     ) {
@@ -565,77 +546,75 @@ extension SuggestionCoordinator {
         if usePreparedContinuationIfPossible() { return }
         if keepTypingPredictionAfterHostPublish() { return }
 
-        // No focus context at all means the user moved away from any editable field — let
-        // `schedulePrediction` and its downstream guards handle the disabled / unsupported state.
-        let textChanged = currentContext?.precedingText != baseline.precedingText
-        let elementChanged = currentContext?.elementIdentifier != baseline.elementIdentifier
-        let selectionChanged = currentContext?.selection.location != baseline.selectionLocation
-        // A replacement can publish intermediate backspaces before its final insertion. A prepared
-        // continuation names the exact target, so do not turn those intermediate slices into new
-        // predictions. Real user input cancels this plan before it starts another polling chain.
-        let awaitingPreparedTarget = preparedContinuation.map { prepared in
-            prepared.awaitingCommit && currentContext.map {
-                SuggestionContinuationPlan.sameFocusedField($0, prepared.plan.sourceSnapshot)
-            } == true
-        } ?? false
-        // After a replacement only new text counts: Chromium can hand out a new AX wrapper while
-        // the old word is still visible, and re-running the typo gate there would replace it twice.
-        // A genuine field switch still cancels this poll through the focus-change path.
-        let hostMovedOn = textChanged || ((elementChanged || selectionChanged) && !baseline.requiresTextChange)
-        if !awaitingPreparedTarget && hostMovedOn {
-            // The publish arrived. When it matches the snapshot a speculative post-acceptance
-            // generation was built against, that generation is already in flight (or applied) for
-            // exactly this content: scheduling another would only retire it and pay the full
-            // round-trip the speculation existed to skip. Stand down and let it land; `apply`
-            // validates via the same signature. Any divergence falls through to the normal
-            // reschedule, whose newer work id retires the speculation automatically.
-            if let expected = pendingSpeculativeContext,
-               currentContext?.sessionIdentity == expected.sessionIdentity,
-               currentContext?.contentSignature == expected.contentSignature {
-                logStage(
-                    "speculation-validated",
-                    workID: currentWorkID,
-                    generation: latestGenerationNumber,
-                    message: "Host published exactly the speculated text; keeping the in-flight generation."
+        // Real user input cancels a prepared continuation before it starts another polling chain,
+        // so a plan still awaiting its target here is the replacement's own publication.
+        switch baseline.nextStep(
+            after: currentContext,
+            awaitingPreparedTarget: preparedContinuation?.awaitsTarget(in: currentContext) ?? false,
+            elapsedMilliseconds: elapsedMs
+        ) {
+        case .published:
+            schedulePredictionForHostPublish(currentContext, keystrokeUptimeNanoseconds: keystrokeUptimeNanoseconds)
+
+        case .generateAtCeiling:
+            schedulePrediction(
+                consumedDelayMilliseconds: Self.elapsedMilliseconds(since: keystrokeUptimeNanoseconds)
+            )
+
+        case .abandonAtCeiling:
+            // Release any queued Tab now instead of accepting a second copy of the correction.
+            releasePostExhaustionAcceptanceWindow()
+            cancelPreparedContinuation()
+
+        case let .pollAgain(interval):
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(interval)) { [weak self] in
+                self?.pollForHostPublish(
+                    baseline: baseline,
+                    keystrokeUptimeNanoseconds: keystrokeUptimeNanoseconds,
+                    pollGeneration: pollGeneration,
+                    elapsedMs: elapsedMs + interval
                 )
-                return
             }
-            pendingSpeculativeContext = nil
-            schedulePrediction(
-                consumedDelayMilliseconds: Self.elapsedMilliseconds(since: baseline.keystrokeUptimeNanoseconds)
+        }
+    }
+
+    /// The publish arrived. When it matches the snapshot a speculative generation was built
+    /// against, that generation is already in flight (or applied) for exactly this content:
+    /// scheduling another would only retire it and pay the full round-trip the speculation existed
+    /// to skip. Stand down and let it land; `apply` validates via the same signature. Any
+    /// divergence falls through to the normal reschedule, whose newer work id retires the
+    /// speculation automatically.
+    private func schedulePredictionForHostPublish(
+        _ published: FocusedInputSnapshot?,
+        keystrokeUptimeNanoseconds: UInt64
+    ) {
+        if let published, speculativeBet.isPaidOff(by: published) {
+            logStage(
+                "speculation-validated",
+                workID: currentWorkID,
+                generation: latestGenerationNumber,
+                message: "Host published exactly the speculated text; keeping the in-flight generation."
             )
+            // The generation may already have finished against the unpublished text and been
+            // parked by `apply`; now that the text matches, it is exactly current.
+            if let parked = speculativeBet.takeParked() {
+                Task { [weak self] in await self?.apply(result: parked.result, workID: parked.workID) }
+            }
             return
         }
-
-        // Ceiling: stop polling and generate anyway. Without this fallback a host that genuinely
-        // produces no AX change (rare but possible — e.g. dead-key composition) would never get
-        // its next prediction.
-        // We already waited the short first interval before entering this method; remaining polls
-        // use the steady cadence until the ceiling.
-        let interval = Self.hostPublishPollIntervalMs
-        let nextElapsed = elapsedMs + interval
-        guard nextElapsed < Self.hostPublishWaitCeilingMs else {
-            if baseline.requiresTextChange {
-                // A delayed or rejected replacement must not become a loop of correcting the
-                // same stale word. Let the next real input restart prediction, and release any
-                // queued Tab now instead of accepting a second copy of the correction.
-                releasePostExhaustionAcceptanceWindow()
-                cancelPreparedContinuation()
-                return
-            }
-            schedulePrediction(
-                consumedDelayMilliseconds: Self.elapsedMilliseconds(since: baseline.keystrokeUptimeNanoseconds)
-            )
-            return
+        if let expected = speculativeBet.expected, let published {
+            logSpeculationMiss(expected: expected, published: published)
         }
+        speculativeBet.clear()
+        schedulePrediction(
+            consumedDelayMilliseconds: Self.elapsedMilliseconds(since: keystrokeUptimeNanoseconds)
+        )
+    }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(interval)) { [weak self] in
-            self?.pollForHostPublish(
-                baseline: baseline,
-                pollGeneration: pollGeneration,
-                elapsedMs: nextElapsed
-            )
-        }
+    /// Retires the newest host-publish poll chain, so its next wake returns before reading AX.
+    /// Every path that cancels or replaces the prediction the poll would schedule calls this.
+    func cancelHostPublishPoll() {
+        hostPublishPollGeneration &+= 1
     }
 
     private static func elapsedMilliseconds(since uptimeNanoseconds: UInt64) -> Int {
@@ -675,6 +654,7 @@ extension SuggestionCoordinator {
                 clearDiagnostics: false
             )
             if event.shouldSchedulePrediction {
+                speculateOnTypedCharacter(event, after: session)
                 schedulePredictionAfterHostPublishDelay()
             }
             return false
@@ -694,7 +674,6 @@ extension SuggestionCoordinator {
                 reason: SuggestionSessionReconciler.overlayHideReason(for: event),
                 clearDiagnostics: false
             )
-            state = .idle
             return false
 
         case .other, .acceptance, .fullAcceptance:

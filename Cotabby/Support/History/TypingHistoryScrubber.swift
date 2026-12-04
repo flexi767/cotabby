@@ -61,10 +61,11 @@ nonisolated enum TypingHistoryScrubber {
         return (typed + rest, typed.count)
     }
 
-    static func scrub(_ text: String) -> String {
-        let result = redact(text, boundary: 0).text
-        guard result.count > maximumRecordCharacters else { return result }
-        return String(result.suffix(maximumRecordCharacters))
+    /// The redaction `scrub(before:after:)` applies, without the caret boundary or the history
+    /// record cap, for callers that bound the text by their own rules (clipboard context keeps its
+    /// head, history keeps its tail).
+    static func redactSecrets(in text: String) -> String {
+        redact(text, boundary: 0).text
     }
 
     /// Replaces every secret-like span and reports where `boundary` (a UTF-16 offset into `text`)

@@ -56,19 +56,33 @@ nonisolated enum BrowserAppDetector {
     /// With the bundle absent here nothing ever flipped that switch, so the system-wide focus query
     /// returned nil and the tracker reported "No focused Accessibility element" on every tick.
     ///
+    /// The Claude desktop app (`com.anthropic.claudefordesktop`, issue #861, reported alongside
+    /// Obsidian) is the same failure in a chat composer. It is a stock Electron app (Electron 44 /
+    /// Chromium 152 as of Claude 4.29), so its composer is a `contenteditable` that only resolves
+    /// once `AXManualAccessibility` wakes the renderer; without an entry here the composer stayed
+    /// dormant unless some other assistive client had already woken it.
+    ///
+    /// Signal Desktop (`org.whispersystems.signal-desktop`, 8.35 / Electron 45) is the same failure in
+    /// a messenger: its composer is a `contenteditable` in a stock Electron renderer that stays
+    /// dormant until primed.
+    ///
     /// Cursor is intentionally absent: it ships under opaque ToDesktop bundle ids
     /// (`com.todesktop.<hash>`) that change between builds, so there is no stable id to allowlist
     /// here without a broad `com.todesktop.` prefix that would also prime unrelated ToDesktop apps.
     private static let electronEditorBundleIdentifiers: Set<String> = [
+        "com.anthropic.claudefordesktop",  // Claude desktop (Electron chat composer) — #861
         "com.clickup.desktop-app",
         // The Chromium-based ChatGPT/Codex desktop build identifies as com.openai.codex.
         // Match its bundle identity, not its display name, so focus recovery can reach its composer.
-        "com.openai.codex",
+        codexDesktopBundleIdentifier,
         "com.microsoft.vscode",          // Visual Studio Code
         "com.microsoft.vscodeinsiders",  // VS Code - Insiders
         "com.vscodium",                  // VSCodium (FOSS VS Code build)
-        "md.obsidian"                    // Obsidian (Electron, CodeMirror 6 editor) — #791
+        "md.obsidian",                   // Obsidian (Electron, CodeMirror 6 editor) — #791
+        "org.whispersystems.signal-desktop"  // Signal Desktop (Electron chat composer)
     ]
+
+    private static let codexDesktopBundleIdentifier = "com.openai.codex"
 
     /// Broad check: is the user typing inside any web browser? Used for prompt tone hints.
     static func isBrowser(bundleIdentifier: String?) -> Bool {
@@ -92,6 +106,14 @@ nonisolated enum BrowserAppDetector {
     static func isElectronEditor(bundleIdentifier: String?) -> Bool {
         guard let lowered = bundleIdentifier?.lowercased() else { return false }
         return electronEditorBundleIdentifiers.contains(lowered)
+    }
+
+    /// Is this the Chromium-based ChatGPT/Codex desktop build? It needs its own focus search and
+    /// priming fallback because its native shell hides the web composer from the standard queries
+    /// (see `FocusTracker` and `ChromiumAccessibilityEnabler`). Case-insensitive for the same reason
+    /// as `isElectronEditor`.
+    static func isCodexDesktop(bundleIdentifier: String?) -> Bool {
+        bundleIdentifier?.lowercased() == codexDesktopBundleIdentifier
     }
 
     /// Gate for the Chromium/Electron-specific AX recovery paths (renderer priming, cursor

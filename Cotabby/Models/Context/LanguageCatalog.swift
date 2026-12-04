@@ -8,7 +8,7 @@ import Foundation
 /// `commonLanguages` backs the tappable palette in `LanguageTagsEditor`; users can also add any
 /// language as free text, so storage is `[String]` of language names rather than a closed enum.
 /// `normalize` is the single chokepoint that keeps stored languages trimmed, de-duplicated, and
-/// capped (mirroring `CustomRulesCatalog`). `promptInstruction(for:)` turns the stored set into the
+/// capped (the `BoundedTagList` rule custom rules use too). `promptInstruction(for:)` turns the stored set into the
 /// hint the renderers inject; it deliberately never forces a language — it defers to the surrounding
 /// text and only falls back to the declared languages when that text is too short to tell, which is
 /// what protects mid-document code-switching while still steering cold-start completions.
@@ -124,26 +124,9 @@ enum LanguageCatalog {
         return base.lowercased()
     }
 
-    /// Trims, drops empties, truncates over-long entries, de-duplicates case-insensitively (keeping
-    /// the first occurrence and its original casing), and caps the count. The single place all
-    /// language mutations pass through.
+    /// The single place all language mutations pass through; see `BoundedTagList.normalize`.
     static func normalize(_ languages: [String]) -> [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-
-        for language in languages {
-            let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-
-            let bounded = String(trimmed.prefix(maxLanguageLength))
-            let key = bounded.lowercased()
-            guard seen.insert(key).inserted else { continue }
-
-            result.append(bounded)
-            if result.count >= maxLanguages { break }
-        }
-
-        return result
+        BoundedTagList.normalize(languages, maxCount: maxLanguages, maxLength: maxLanguageLength)
     }
 
     /// Builds the soft language hint injected into both prompt backends, or `nil` when the user has

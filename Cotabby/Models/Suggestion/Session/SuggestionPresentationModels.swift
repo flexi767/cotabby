@@ -1,18 +1,7 @@
 import CoreGraphics
 import Foundation
 
-/// Presentation-facing suggestion state shared by the coordinator, presenter, overlays, and diagnostics.
-
-/// High-level suggestion states surfaced to the menu and overlay logic.
-enum SuggestionDebugState: Equatable {
-    case idle
-    case disabled(String)
-    case debouncing
-    case generating
-    case ready(text: String, latency: TimeInterval)
-    case failed(String)
-
-}
+/// Presentation-facing suggestion values shared by the coordinator, presenter, and overlays.
 
 /// Geometry needed to render ghost text in the same visual line box as the host editor.
 ///
@@ -94,6 +83,11 @@ struct SuggestionOverlayGeometry: Equatable, Sendable {
     /// rather than the document's margin. Ghost text that wraps onto another line aligns to this
     /// instead of the frame, so overflow lines land on the host's margin like its own text does.
     let observedContentEdges: ObservedContentEdges?
+    /// True when `caretRect` is a `.layoutEstimated` line whose Y came from default insets rather
+    /// than anything the host measured (`TextLayoutCaretEstimator.Estimate.isVerticallyCalibrated`).
+    /// Its X still follows the text, but the line may sit well above or below the host's real one,
+    /// so the mirror card anchors under the field instead of under that guessed line.
+    let isCaretLineVerticallyUncalibrated: Bool
 
     init(
         caretRect: CGRect,
@@ -117,7 +111,8 @@ struct SuggestionOverlayGeometry: Equatable, Sendable {
         wrappedRun: WrappedRunAnchor? = nil,
         pixelBaselineOffset: CGFloat? = nil,
         pixelLineInkWidth: CGFloat? = nil,
-        observedContentEdges: ObservedContentEdges? = nil
+        observedContentEdges: ObservedContentEdges? = nil,
+        isCaretLineVerticallyUncalibrated: Bool = false
     ) {
         self.caretRect = caretRect
         self.inputFrameRect = inputFrameRect
@@ -141,6 +136,7 @@ struct SuggestionOverlayGeometry: Equatable, Sendable {
         self.pixelBaselineOffset = pixelBaselineOffset
         self.pixelLineInkWidth = pixelLineInkWidth
         self.observedContentEdges = observedContentEdges
+        self.isCaretLineVerticallyUncalibrated = isCaretLineVerticallyUncalibrated
     }
 
     /// Returns a copy with only `caretRect` replaced. Used to advance the ghost by an exact measured
@@ -166,7 +162,8 @@ struct SuggestionOverlayGeometry: Equatable, Sendable {
             elementFrameRect: elementFrameRect,
             lineTextBeforeCaret: lineTextBeforeCaret,
             wrappedRun: wrappedRun,
-            observedContentEdges: observedContentEdges
+            observedContentEdges: observedContentEdges,
+            isCaretLineVerticallyUncalibrated: isCaretLineVerticallyUncalibrated
         )
     }
 
@@ -212,9 +209,9 @@ struct SuggestionOverlayGeometry: Equatable, Sendable {
 /// The overlay is intentionally modeled as data so diagnostics can reason about visibility
 /// without poking into AppKit window objects directly.
 ///
-/// `visible` carries the active `CompletionRenderMode` so the focus debug overlay, tests, and
-/// presenter state-diffing can distinguish an inline ghost from a mirror card without inspecting
-/// `OverlayController` internals.
+/// `visible` also records the `CompletionRenderMode` the controller resolved, so tests can tell an
+/// inline ghost from a mirror card without inspecting `OverlayController` internals. Production
+/// consumers compare only text and geometry (see `SuggestionOverlayPresenter`).
 enum OverlayState: Equatable {
     case hidden(reason: String)
     case visible(text: String, geometry: SuggestionOverlayGeometry, mode: CompletionRenderMode)
@@ -225,12 +222,5 @@ enum OverlayState: Equatable {
         }
 
         return false
-    }
-
-    var visibleMode: CompletionRenderMode? {
-        guard case let .visible(_, _, mode) = self else {
-            return nil
-        }
-        return mode
     }
 }

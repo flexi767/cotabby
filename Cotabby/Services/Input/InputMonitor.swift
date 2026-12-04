@@ -8,7 +8,7 @@ import Logging
 /// acceptance, and compatibility-relevant pointer presses. This is the boundary between raw
 /// CGEvents and Cotabby's smaller input-event vocabulary.
 ///
-/// `CapturedInputEvent` now lives in `Models/InputModels.swift` so the rest of the app can depend
+/// `CapturedInputEvent` lives in `Models/Input/InputModels.swift` so the rest of the app can depend
 /// on the semantic event type without importing this event-tap implementation.
 
 /// Snapshot of the key data `InputMonitor` needs after a raw `CGEvent` enters the tap callback.
@@ -84,7 +84,66 @@ enum InputMonitorAcceptTapDecision: Equatable {
     case consume
 }
 
-/// Installs two taps:
+/// One installed CGEvent tap: the mach port plus the run-loop source that delivers its callbacks.
+/// The two only make sense together, so pairing them means a tap can never be half torn down.
+private struct EventTap {
+    private let port: CFMachPort
+    private let runLoopSource: CFRunLoopSource?
+
+    /// Creates an enabled session tap whose callbacks arrive on the main run loop. `owner` is
+    /// passed unretained as the callback's `userInfo`; the owner must invalidate the tap before it
+    /// goes away.
+    static func install(
+        place: CGEventTapPlacement,
+        options: CGEventTapOptions,
+        mask: CGEventMask,
+        owner: InputMonitor,
+        callback: CGEventTapCallBack
+    ) -> EventTap? {
+        guard let port = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: place,
+            options: options,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: Unmanaged.passUnretained(owner).toOpaque()
+        ) else {
+            return nil
+        }
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+        if let source {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        CGEvent.tapEnable(tap: port, enable: true)
+        return EventTap(port: port, runLoopSource: source)
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        CGEvent.tapEnable(tap: port, enable: enabled)
+    }
+
+    func invalidate() {
+        if let runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+        }
+        CFMachPortInvalidate(port)
+    }
+}
+
+/// Virtual key codes the classifier treats by behavior rather than by character.
+private enum ClassifiedKeyCodes {
+    /// Left, Right, Down, Up.
+    static let arrows: Set<CGKeyCode> = [123, 124, 125, 126]
+    /// Backspace and forward delete.
+    static let deletions: Set<CGKeyCode> = [51, 117]
+    /// Escape, Return, Keypad Enter.
+    static let dismissals: Set<CGKeyCode> = [53, 36, 76]
+    /// A, Z, X, V: with Command held these select-all, undo, cut, and paste, all of which change
+    /// the field's text or selection.
+    static let commandMutations: Set<CGKeyCode> = [0, 6, 7, 9]
+}
+
+/// Installs three taps:
 /// - A steady-state `.listenOnly` observer at the head of the chain. Listen-only taps do not gate
 ///   event delivery on the callback's return, so a slow main actor cannot stall input in unrelated
 ///   apps (DaVinci Resolve's Spacebar play/pause is the canonical victim of an active tap here — see
@@ -93,6 +152,7 @@ enum InputMonitorAcceptTapDecision: Equatable {
 ///   This is the only path that consumes events, so it also owns acceptance side effects. Keeping
 ///   insertion and consumption in the same callback prevents the coordinator from hiding the overlay
 ///   before the tap has decided what to do with the original key.
+/// - A `.defaultTap` toggle tap at the head, installed only while a global-toggle hotkey is bound.
 @MainActor
 final class InputMonitor {
     var onEvent: ((CapturedInputEvent) -> Bool)?
@@ -107,12 +167,12 @@ final class InputMonitor {
     /// window move or resize), so the focus tracker can re-read the field once the host has acted.
     var onPointerUp: (@MainActor () -> Void)?
 
-    /// While an emoji capture session is active, the picker controller decides per key whether the
-    /// active tap should swallow it (navigation, Return/Tab, Escape) or let it reach the field
-    /// (query characters). `.notHandled` means no capture is active, so the accept tap falls through
+    /// While an inline-command capture (emoji picker or macro preview) is active, its controller
+    /// decides per key whether the active tap should swallow it (navigation, the commit key, Escape)
+    /// or let it reach the field (query characters). `.notHandled` means no capture is active, so the accept tap falls through
     /// to its normal accept-key logic. The decision is computed by the observer pass for the same
     /// event, so this closure is a fast, side-effect-free read.
-    var emojiCaptureKeyDecider: (@MainActor (InputMonitorKeyEvent) -> InputMonitorAcceptTapDecision)?
+    var inlineCommandKeyDecider: (@MainActor (InputMonitorKeyEvent) -> InputMonitorAcceptTapDecision)?
 
     /// Reads the current word-accept binding atomically at event time.
     var acceptanceBindingProvider: @MainActor () -> (keyCode: CGKeyCode, modifiers: ShortcutModifierMask) = {
@@ -153,7 +213,7 @@ final class InputMonitor {
     /// Cotabby runs, so this costs the always-on tap the global-toggle hotkey already pays. Tab and
     /// modified bindings are never affected: they keep their normal meaning when nothing is shown.
     var ownsCharacterAcceptKey = false {
-        didSet { updateAcceptTapState() }
+        didSet { setAcceptTapReason(.characterAcceptKey, active: ownsCharacterAcceptKey) }
     }
 
     /// Called for a press of the character accept key (see `ownsCharacterAcceptKey`) that did not
@@ -167,35 +227,22 @@ final class InputMonitor {
     private let permissionProvider: @MainActor () -> Bool
     private let suppressionController: InputSuppressionController
 
-    private var observerTap: CFMachPort?
-    private var observerRunLoopSource: CFRunLoopSource?
+    private var observerTap: EventTap?
 
-    private var acceptTap: CFMachPort?
-    private var acceptRunLoopSource: CFRunLoopSource?
+    private var acceptTap: EventTap?
+    /// Decides when `acceptTap` is installed, enabled, parked, and released; this class only
+    /// applies its effects to the real tap.
+    ///
+    /// Internal instead of private so unit tests can stage tap ownership and exercise observer
+    /// routing without installing global event taps. Production only mutates it through
+    /// `setAcceptInterceptionActive(_:)`, `setCaptureInterceptionActive(_:)`, and the timers
+    /// those arm.
+    var acceptTapLifecycle = AcceptTapLifecycle()
 
     /// Dedicated consuming tap for the global-toggle hotkey. Lives independently of the accept tap
     /// because it must fire even when no suggestion is visible — and even when Cotabby is globally
     /// disabled, since the whole purpose of the hotkey is to flip that switch back on.
-    private var toggleTap: CFMachPort?
-    private var toggleRunLoopSource: CFRunLoopSource?
-
-    /// Tracks whether the consuming tap currently owns accept-key semantics. This is separate
-    /// from "a suggestion exists": the observer should only suppress accept-key callbacks when a
-    /// real default tap can make the consume/pass-through decision for that same physical key.
-    ///
-    /// Internal instead of private so unit tests can exercise observer routing without installing
-    /// global event taps.
-    var isAcceptTapOwningAcceptKeys = false
-
-    /// The two independent reasons to keep the active tap installed. A visible suggestion needs to
-    /// consume the accept key; an in-progress emoji capture needs to consume navigation and commit
-    /// keys. Tracking them separately means neither feature removes the tap while the other still
-    /// needs it, and the tap is gone entirely when both are idle (the issue #328 invariant).
-    private var suggestionInterceptionActive = false
-    /// Internal (not private) for the same reason as `isAcceptTapOwningAcceptKeys`: tests stage the
-    /// "emoji capture open" state directly to exercise observer routing without installing real taps.
-    /// Production only mutates this through `setCaptureInterceptionActive(_:)`.
-    var captureInterceptionActive = false
+    private var toggleTap: EventTap?
 
     init(
         permissionProvider: @escaping @MainActor () -> Bool,
@@ -211,9 +258,13 @@ final class InputMonitor {
         refresh()
     }
 
-    /// Removes both taps and stops observing keyboard events.
+    /// Removes every tap and stops observing keyboard events.
     func stop() {
         CotabbyLogger.app.info("Input monitor stopping")
+        removeAllTaps()
+    }
+
+    private func removeAllTaps() {
         destroyAcceptTap()
         destroyToggleTap()
         destroyObserverTap()
@@ -226,11 +277,9 @@ final class InputMonitor {
         if permissionProvider() {
             installObserverTapIfNeeded()
             refreshToggleTap()
-            updateAcceptTapState()
+            setAcceptTapReason(.characterAcceptKey, active: ownsCharacterAcceptKey)
         } else {
-            destroyAcceptTap()
-            destroyToggleTap()
-            destroyObserverTap()
+            removeAllTaps()
         }
     }
 
@@ -251,60 +300,65 @@ final class InputMonitor {
 
     private static let disabledKeyCode: CGKeyCode = CGKeyCode(UInt16.max)
 
-    /// How long the accept tap lingers (fail-open) after the overlay hides before its mach port is
-    /// invalidated. A final-chunk accept runs *inside* this tap's own callback: it posts the
-    /// synthetic insertion to `.cghidEventTap` and then hides the overlay, which routes back here to
-    /// tear the tap down. Invalidating the mach port in that same run-loop turn pulls the tap out of
-    /// the session tap chain before the just-posted synthetic keystroke drains through it, so the
-    /// last accepted word never reaches the host (non-final words keep the overlay visible and never
-    /// hit this path, which is why only the final word failed to commit). Deferring the invalidation
-    /// one short hop lets the synthetic event finish delivery first. This is the invariant PR #385
-    /// ("Fix last tab issue") protected before the two-tap ownership rewrite dropped it.
-    private static let acceptTapTeardownDelaySeconds: TimeInterval = 0.05
+    /// `ProcessInfo.systemUptime` of the last keydown the observer saw, real or synthetic. The
+    /// accept tap's idle disable is measured from it (see `AcceptTapLifecycle.idleCheckFired`).
+    private var lastObservedKeyDownUptime: TimeInterval?
 
     /// Suggestion-overlay reason for the active tap. The coordinator calls this when a suggestion
     /// becomes visible or hidden, so Cotabby only enters the synchronous event path while there is
     /// something to accept.
     func setAcceptInterceptionActive(_ active: Bool) {
-        suggestionInterceptionActive = active
-        updateAcceptTapState()
+        setAcceptTapReason(.suggestion, active: active)
     }
 
     /// Emoji-capture reason for the active tap. The emoji controller calls this when a `:query`
     /// capture opens or closes, so the tap can consume navigation and commit keys for the duration.
     func setCaptureInterceptionActive(_ active: Bool) {
-        captureInterceptionActive = active
-        updateAcceptTapState()
+        setAcceptTapReason(.emojiCapture, active: active)
     }
 
-    /// Installs the active tap when either reason wants it and tears it down otherwise. Recomputes
-    /// accept-key ownership: only a visible suggestion claims the accept key at the observer layer.
-    /// When the tap exists solely for emoji capture, the observer must keep routing the accept key
-    /// (Tab) to the coordinator so the emoji controller — not the suggestion accept path — acts on it.
-    private func updateAcceptTapState() {
-        let wantsTap = permissionProvider()
-            && (suggestionInterceptionActive || captureInterceptionActive || ownsCharacterAcceptKey)
-        // Only a visible suggestion claims the accept key at the observer layer. When the tap exists
-        // solely for emoji capture, the observer must keep routing the accept key (Tab) to the
-        // coordinator so the emoji controller — not the suggestion accept path — acts on it. Setting
-        // this synchronously (even on teardown) lets the fail-open preflight resume passing keys
-        // through immediately.
-        isAcceptTapOwningAcceptKeys = wantsTap && suggestionInterceptionActive
-        if wantsTap {
-            installAcceptTapIfNeeded()
-        } else {
-            // Defer only the mach-port invalidation, so a final-chunk accept's synthetic insertion can
-            // drain before the tap is removed (see `acceptTapTeardownDelaySeconds`). Re-check both
-            // reasons at fire time so a suggestion or an emoji capture that re-armed the tap during the
-            // delay keeps it installed.
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.acceptTapTeardownDelaySeconds) { [weak self] in
+    private func setAcceptTapReason(_ reason: AcceptTapLifecycle.Reasons, active: Bool) {
+        let hasPermission = permissionProvider()
+        apply(acceptTapLifecycle.setReason(reason, active: active, hasPermission: hasPermission))
+    }
+
+    /// Carries out what the lifecycle decided. Timers report back into the lifecycle, which drops
+    /// the ones a later reason change has made stale.
+    private func apply(_ effect: AcceptTapLifecycle.Effect) {
+        switch effect {
+        case .none:
+            break
+
+        case .intercept(let reenableParkedTap):
+            ensureAcceptTapIntercepting(reenableParkedTap: reenableParkedTap)
+
+        case .scheduleIdleCheck(let generation, let delay):
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self else { return }
-                let stillWanted = self.permissionProvider()
-                    && (self.suggestionInterceptionActive || self.captureInterceptionActive
-                        || self.ownsCharacterAcceptKey)
-                guard !stillWanted else { return }
-                self.destroyAcceptTap()
+                let hasPermission = self.permissionProvider()
+                let next = self.acceptTapLifecycle.idleCheckFired(
+                    generation: generation,
+                    hasPermission: hasPermission,
+                    lastKeyDownUptime: self.lastObservedKeyDownUptime,
+                    nowUptime: ProcessInfo.processInfo.systemUptime
+                )
+                self.apply(next)
             }
+
+        case .park(let disableTap, let releaseGeneration, let delay):
+            if disableTap, let acceptTap {
+                acceptTap.setEnabled(false)
+                CotabbyLogger.app.debug("CGEvent accept tap disabled")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                let hasPermission = self.permissionProvider()
+                let next = self.acceptTapLifecycle.releaseFired(generation: releaseGeneration, hasPermission: hasPermission)
+                self.apply(next)
+            }
+
+        case .release:
+            invalidateAcceptTap()
         }
     }
 
@@ -328,34 +382,29 @@ final class InputMonitor {
             }
         }
 
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
+        guard let tap = EventTap.install(
             place: .headInsertEventTap,
             options: .listenOnly,
-            eventsOfInterest: CGEventMask(mask),
-            callback: callback,
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
+            mask: CGEventMask(mask),
+            owner: self,
+            callback: callback
         ) else {
-            CotabbyLogger.app.warning("Failed to create CGEvent observer tap — Input Monitoring permission may be missing")
+            CotabbyLogger.app.warning("Failed to create CGEvent observer tap — Accessibility permission may be missing")
             return
         }
-        CotabbyLogger.app.info("CGEvent observer tap installed (listen-only)")
-
         observerTap = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        observerRunLoopSource = source
-
-        if let source {
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-
-        CGEvent.tapEnable(tap: tap, enable: true)
+        CotabbyLogger.app.info("CGEvent observer tap installed (listen-only)")
     }
 
-    private func installAcceptTapIfNeeded() {
-        // Ownership of the accept key is decided by `updateAcceptTapState`, not here, so this method
-        // only guarantees the tap exists.
-        guard acceptTap == nil else {
+    /// Makes sure the accept tap exists and is intercepting. An installed tap is already enabled
+    /// unless the lifecycle parked it; a missing one (first use, or an earlier install that
+    /// failed) is created.
+    private func ensureAcceptTapIntercepting(reenableParkedTap: Bool) {
+        if let acceptTap {
+            if reenableParkedTap {
+                acceptTap.setEnabled(true)
+                CotabbyLogger.app.debug("CGEvent accept tap re-enabled")
+            }
             return
         }
 
@@ -374,28 +423,18 @@ final class InputMonitor {
         // Tail-append so this tap runs *after* the head-inserted observer. The observer is
         // listen-only and intentionally ignores acceptance keys, so the default tap remains the
         // single place where accept insertion and original-key consumption are decided.
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
+        guard let tap = EventTap.install(
             place: .tailAppendEventTap,
             options: .defaultTap,
-            eventsOfInterest: CGEventMask(mask),
-            callback: callback,
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
+            mask: CGEventMask(mask),
+            owner: self,
+            callback: callback
         ) else {
             CotabbyLogger.app.warning("Failed to create CGEvent accept tap")
             return
         }
-        CotabbyLogger.app.info("CGEvent accept tap installed (active, accept-key only)")
-
         acceptTap = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        acceptRunLoopSource = source
-
-        if let source {
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-
-        CGEvent.tapEnable(tap: tap, enable: true)
+        CotabbyLogger.app.info("CGEvent accept tap installed (active, accept-key only)")
     }
 
     private func installToggleTapIfNeeded() {
@@ -419,72 +458,46 @@ final class InputMonitor {
         // tap) gets a chance to consume the keystroke. The callback returns `nil` only when the
         // event matches the bound hotkey, so unrelated keys still drain through to the rest of the
         // chain in their normal order.
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
+        guard let tap = EventTap.install(
             place: .headInsertEventTap,
             options: .defaultTap,
-            eventsOfInterest: CGEventMask(mask),
-            callback: callback,
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
+            mask: CGEventMask(mask),
+            owner: self,
+            callback: callback
         ) else {
             CotabbyLogger.app.warning("Failed to create CGEvent toggle tap")
             return
         }
-        CotabbyLogger.app.info("CGEvent toggle tap installed (active, toggle-hotkey only)")
-
         toggleTap = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        toggleRunLoopSource = source
-
-        if let source {
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-
-        CGEvent.tapEnable(tap: tap, enable: true)
+        CotabbyLogger.app.info("CGEvent toggle tap installed (active, toggle-hotkey only)")
     }
 
     private func destroyObserverTap() {
-        if let source = observerRunLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        observerRunLoopSource = nil
-
-        if let tap = observerTap {
-            CFMachPortInvalidate(tap)
-        }
+        observerTap?.invalidate()
         observerTap = nil
     }
 
+    /// Tears the accept tap down from outside its lifecycle (stopping, or permission revoked).
     private func destroyAcceptTap() {
-        isAcceptTapOwningAcceptKeys = false
-        guard acceptTap != nil || acceptRunLoopSource != nil else {
+        acceptTapLifecycle.tapRemoved()
+        invalidateAcceptTap()
+    }
+
+    private func invalidateAcceptTap() {
+        guard let acceptTap else {
             return
         }
-        if let source = acceptRunLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        acceptRunLoopSource = nil
-
-        if let tap = acceptTap {
-            CFMachPortInvalidate(tap)
-        }
-        acceptTap = nil
+        acceptTap.invalidate()
+        self.acceptTap = nil
         CotabbyLogger.app.info("CGEvent accept tap removed")
     }
 
     private func destroyToggleTap() {
-        guard toggleTap != nil || toggleRunLoopSource != nil else {
+        guard let toggleTap else {
             return
         }
-        if let source = toggleRunLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        toggleRunLoopSource = nil
-
-        if let tap = toggleTap {
-            CFMachPortInvalidate(tap)
-        }
-        toggleTap = nil
+        toggleTap.invalidate()
+        self.toggleTap = nil
         CotabbyLogger.app.info("CGEvent toggle tap removed")
     }
 
@@ -497,9 +510,7 @@ final class InputMonitor {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             CotabbyLogger.app.warning("Toggle tap was disabled by system, re-enabling")
-            if let toggleTap {
-                CGEvent.tapEnable(tap: toggleTap, enable: true)
-            }
+            toggleTap?.setEnabled(true)
             return Unmanaged.passUnretained(event)
 
         case .keyDown:
@@ -537,12 +548,13 @@ final class InputMonitor {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             CotabbyLogger.app.warning("Observer tap was disabled by system, re-enabling")
-            if let observerTap {
-                CGEvent.tapEnable(tap: observerTap, enable: true)
-            }
+            observerTap?.setEnabled(true)
             return Unmanaged.passUnretained(event)
 
         case .keyDown:
+            // Every keydown, synthetic insertions included, is input in flight that a tap toggle
+            // could drop; the idle disable waits for quiet measured from here.
+            lastObservedKeyDownUptime = ProcessInfo.processInfo.systemUptime
             // Identity first: every event the inserter posts carries the synthetic marker, which
             // survives any counter race. The countdown alone proved leaky under rapid accept
             // bursts (async tap delivery interleaves chunks), and one leaked synthetic keydown
@@ -621,9 +633,10 @@ final class InputMonitor {
     func handleAcceptTap(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            CotabbyLogger.app.warning("Accept tap was disabled by system, re-enabling")
-            if let acceptTap {
-                CGEvent.tapEnable(tap: acceptTap, enable: true)
+            // Only undo a system-initiated disable; a tap Cotabby paused between suggestions stays off.
+            if let acceptTap, acceptTapLifecycle.isTapEnabled {
+                CotabbyLogger.app.warning("Accept tap was disabled by system, re-enabling")
+                acceptTap.setEnabled(true)
             }
             return Unmanaged.passUnretained(event)
 
@@ -665,8 +678,8 @@ final class InputMonitor {
     /// means no capture is active, so the accept-key path takes over. Mirrors `handleAcceptTap`'s
     /// keydown branch without CoreGraphics event allocation.
     func resolveAcceptKeyDown(_ keyEvent: InputMonitorKeyEvent) -> InputMonitorAcceptTapDecision {
-        if let emojiCaptureKeyDecider {
-            let decision = emojiCaptureKeyDecider(keyEvent)
+        if let inlineCommandKeyDecider {
+            let decision = inlineCommandKeyDecider(keyEvent)
             if decision != .notHandled {
                 return decision
             }
@@ -741,13 +754,13 @@ final class InputMonitor {
         // While an emoji capture is open, the accept key must reach the observer's `onEvent` so the
         // emoji controller can commit on it. The emoji commit fires from the listen-only observer pass
         // (the accept tap only swallows the key afterward), so suppressing the accept key here — which
-        // we do whenever a ghost suggestion is concurrently visible (`isAcceptTapOwningAcceptKeys`) —
+        // we do whenever a ghost suggestion is concurrently visible (`ownsAcceptKeys`) —
         // would freeze the emoji controller out of its own commit key and route Tab to the suggestion
         // accept path instead. Excluding capture from acceptance recognition keeps the emoji picker's
         // "first look at every keystroke" invariant intact even when a suggestion overlay is showing.
-        let recognizesAcceptance = (isAcceptTapOwningAcceptKeys
+        let recognizesAcceptance = (acceptTapLifecycle.ownsAcceptKeys
             || (ownsCharacterAcceptKey && acceptTap != nil && isCharacterAcceptKey(keyEvent)))
-            && !captureInterceptionActive
+            && !acceptTapLifecycle.reasons.contains(.emojiCapture)
         let capturedEvent = classify(keyEvent: keyEvent, recognizesAcceptance: recognizesAcceptance)
         // Trace-level so it is free at the default floor; under `-cotabby-debug` every observed key
         // lands in the JSONL stream, which is how a "why did the ghost vanish" report gets answered.
@@ -785,36 +798,33 @@ final class InputMonitor {
         let keyCode = keyEvent.keyCode
         let flags = keyEvent.flags
 
-        // Normalize to just the four bits we care about — `CGEventFlags` also carries caps lock,
-        // numeric pad, secondary fn, and device flags that must not influence shortcut equality.
         if recognizesAcceptance, let kind = acceptanceKind(for: keyEvent) {
             return CapturedInputEvent(kind: kind, keyCode: keyCode, characters: "", flags: flags)
         }
 
         // We classify events by behavior instead of raw key codes alone.
         // That keeps the prediction layer coupled to "what happened" rather than "which key fired."
-        if [123, 124, 125, 126].contains(keyCode) {
+        if ClassifiedKeyCodes.arrows.contains(keyCode) {
             return CapturedInputEvent(kind: .navigation, keyCode: keyCode, characters: "", flags: flags)
         }
 
-        // Backspace (51) and forward-delete (117) mutate field content. Return (36) and Keypad
-        // Enter (76) intentionally fall through to the dismissal block below alongside Escape.
+        // Backspace and forward delete mutate field content. Return and Keypad Enter
+        // intentionally fall through to the dismissal block below alongside Escape.
         // Enter often acts as navigation rather than text input (Find Bar next-match, single-line
         // form submit, chat send), and even in multi-line fields the next character typed will
         // schedule a fresh prediction anyway — regenerating on Enter itself just masks the user's
         // post-Enter action with a stale overlay.
-        if [51, 117].contains(keyCode) {
+        if ClassifiedKeyCodes.deletions.contains(keyCode) {
             return CapturedInputEvent(kind: .textMutation, keyCode: keyCode, characters: "", flags: flags)
         }
 
-        // 53 = Escape, 36 = Return, 76 = Keypad Enter.
-        if [53, 36, 76].contains(keyCode) {
+        if ClassifiedKeyCodes.dismissals.contains(keyCode) {
             return CapturedInputEvent(kind: .dismissal, keyCode: keyCode, characters: "", flags: flags)
         }
 
         if flags.contains(.maskCommand) {
-            let mutationShortcutKeyCodes: Set<CGKeyCode> = [0, 6, 7, 9]
-            let kind: CapturedInputEvent.Kind = mutationShortcutKeyCodes.contains(keyCode) ? .shortcutMutation : .dismissal
+            let kind: CapturedInputEvent.Kind =
+                ClassifiedKeyCodes.commandMutations.contains(keyCode) ? .shortcutMutation : .dismissal
             return CapturedInputEvent(kind: kind, keyCode: keyCode, characters: "", flags: flags)
         }
 
@@ -864,7 +874,7 @@ final class InputMonitor {
 }
 
 extension InputMonitor: SuggestionInputMonitoring {}
-extension InputMonitor: EmojiInputIntercepting {}
+extension InputMonitor: InlineCommandInputIntercepting {}
 
 private extension CapturedInputEvent.Kind {
     /// Acceptance is the one event family that must be handled by the consuming tap, not the

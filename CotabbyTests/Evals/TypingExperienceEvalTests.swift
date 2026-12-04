@@ -48,7 +48,7 @@ final class TypingExperienceEvalTests: XCTestCase {
         runs.append(cancellation)
 
         let report = TypingExperienceReport(
-            model: manager.diagnostics.modelFilePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "unknown",
+            model: manager.loadedModelFileURL?.lastPathComponent ?? "unknown",
             runs: runs
         )
         let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -207,14 +207,14 @@ final class TypingExperienceEvalTests: XCTestCase {
         let context = rig.interactionState.materializeContext(from: source)
         let session = rig.interactionState.startSession(fullText: "forward", liveContext: context,
             latency: 0, kind: .correction(typoWord: "forwad"))
-        rig.coordinator.state = .ready(text: "forward", latency: 0)
+        rig.coordinator.state = .ready
         rig.coordinator.presentOverlay(text: "forward", at: source.caretRect, context: context, isCorrection: true)
         rig.coordinator.prepareContinuation(after: session, rawContext: source)
         run.record("correction-offered", text: source.precedingText, rig: rig, engine: engine)
         try await waitFor("Real-model correction lookahead did not produce a usable continuation") {
-            rig.coordinator.preparedContinuation?.text != nil && engine.inFlightCount == 0
+            rig.coordinator.preparedContinuation?.readyText != nil && engine.inFlightCount == 0
         }
-        let prepared = try XCTUnwrap(rig.coordinator.preparedContinuation?.text)
+        let prepared = try XCTUnwrap(rig.coordinator.preparedContinuation?.readyText)
         XCTAssertEqual(engine.records.map(\.prefix), [target])
         XCTAssertFalse(prepared.isEmpty)
         XCTAssertEqual(rig.interactionState.activeSession?.fullText, "forward")

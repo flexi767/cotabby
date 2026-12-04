@@ -22,15 +22,14 @@ enum CompletionSuppressionReason: String, Sendable, Equatable {
     case duplicatesTrailingText
     /// The completion echoed the tail of the preceding text in full, leaving nothing new to add.
     case echoesPrecedingText
-    /// Printable characters survived but carried control/replacement glyphs the safety gate rejects.
+    /// Printable characters survived but carried control, replacement, invisible, or bidi-reordering
+    /// scalars the safety gate rejects (see `InsertionSafetyGate`).
     case unsafeToInsert
     /// The runtime withheld the completion because its mean per-token log-probability fell below
     /// the confidence floor: the model itself was unsure, and showing nothing beats a guess.
     /// Attributed by the engine (the runtime reports it on `LlamaGenerationOutput`), not by the
     /// normalizer, which never sees the withheld text.
     case lowConfidence
-    /// The request was anchored at a word boundary and the model completed a different word than
-    /// the one the user had started (see `WordBoundaryAnchorPolicy`).
     /// Nothing but punctuation or symbols survived: not a continuation the user can use.
     case noWordContent
     /// Closing punctuation offered right after the user typed a space.
@@ -73,8 +72,10 @@ enum SuggestionTextNormalizer {
         // the reasoning text never reaches the continuation logic below.
         normalized = stripThinkBlocks(normalized)
 
-        normalized = strippingPromptEcho(normalized, request: request, promptEchoCandidates: promptEchoCandidates)
+        let promptCleanup = strippingPromptEcho(normalized, request: request, promptEchoCandidates: promptEchoCandidates)
+        normalized = promptCleanup.text
 
+        var removedLeadingNewline = promptCleanup.removedLeadingNewline || leadingWhitespaceContainsNewline(normalized)
         normalized = normalized.trimmingCharacters(in: .controlCharacters.union(.newlines))
 
         // Small instruction-tuned models often emit one or more leading newlines before the actual
@@ -95,8 +96,14 @@ enum SuggestionTextNormalizer {
         // surfaces the real continuation instead of collapsing to the first label line. This is a
         // best-effort catch, not the fix: the durable fix is feeding instruct models their own chat
         // template so instructions never read as content in the first place.
-        normalized = stripLeadingScaffoldingLabels(normalized)
+        let scaffoldingCleanup = stripLeadingScaffoldingLabels(normalized)
+        normalized = scaffoldingCleanup.text
+        removedLeadingNewline = removedLeadingNewline || scaffoldingCleanup.removedLeadingNewline
+            || leadingWhitespaceContainsNewline(normalized)
         normalized = normalized.trimmingCharacters(in: .newlines)
+        // A base model can also write out a whole preface sentence of the prompt after a real start
+        // ("4 5.6 Sol\nThe user usually writes in"); keep only what came before it.
+        normalized = PromptPrefaceEchoFilter.truncated(normalized)
 
         if request.isMultiLineEnabled {
             // Multi-line mode: keep content up to the first blank-line boundary (double newline)
@@ -112,8 +119,10 @@ enum SuggestionTextNormalizer {
                 normalized.unicodeScalars.removeLast()
             }
         } else {
-            // Single-line mode: only surface the immediate continuation line.
-            if let firstLine = normalized.split(separator: "\n", maxSplits: 1).first {
+            // Skip whitespace-only leading lines, but retain ordinary leading spaces when no
+            // newline was removed. Multiline output above keeps its existing formatting.
+            let content = normalized.drop(while: { removedLeadingNewline && $0.isWhitespace })
+            if let firstLine = content.split(separator: "\n", maxSplits: 1).first {
                 normalized = String(firstLine)
             }
         }
@@ -137,6 +146,22 @@ enum SuggestionTextNormalizer {
         normalized = stripEchoPrefix(normalized, precedingText: request.context.precedingText)
         let collapsedByEcho = !beforeEchoStrip.isEmpty && normalized.isEmpty
 
+        // Flattening a leading line break must not glue two words together. Decide at the
+        // surviving seam so echo cleanup, punctuation, existing whitespace and spaceless scripts
+        // cannot turn the removed delimiter into an unwanted space. Multiline behavior stays intact.
+        // The single-line branch discards the model's own whitespace after the newline, so this is
+        // also the only place a space before "(for example)" or "$5" can be restored.
+        if removedLeadingNewline, !request.isMultiLineEnabled,
+           let first = normalized.first, let last = request.context.precedingText.last,
+           startsNewToken(first),
+           !first.unicodeScalars.contains(where: CaretWordContext.isUnspacedScript),
+           !last.unicodeScalars.contains(where: CaretWordContext.isUnspacedScript),
+           GhostSpaceBoundary.needsLeadingSpace(
+               openingQuoteNormalized(normalized), precedingText: request.context.precedingText, boundary: .newWord
+           ) {
+            normalized = " " + normalized
+        }
+
         // Deterministic space management runs AFTER echo suppression because stripping echoed
         // words can expose a leading space (e.g. "world is" → " is"). If the preceding text
         // already ends with whitespace we strip the leading space to prevent double-spacing.
@@ -148,8 +173,8 @@ enum SuggestionTextNormalizer {
             normalized = String(normalized.drop(while: { $0.isWhitespace }))
         }
 
-        // Final safety gate: never surface control characters, replacement glyphs, or
-        // whitespace-only output as ghost text. Returning empty makes the coordinator treat this
+        // Final safety gate: never surface control characters, replacement glyphs, invisible or
+        // bidi-reordering scalars, or whitespace-only output as ghost text. Returning empty makes the coordinator treat this
         // as "no suggestion" and regenerate rather than insert junk on Tab.
         guard InsertionSafetyGate.isSafeToInsert(normalized) else {
             return SuggestionNormalizationResult(
@@ -191,19 +216,79 @@ enum SuggestionTextNormalizer {
     }
 
     /// Removes an echoed prompt (or, for Apple Intelligence's short task prompt, the echoed visible
-    /// prefix) from the front of the output.
-    private static func strippingPromptEcho(_ text: String, request: SuggestionRequest, promptEchoCandidates: [String]) -> String {
+    /// prefix) from the front of the output, retaining boundary evidence only for the surviving seam.
+    private static func strippingPromptEcho(
+        _ text: String, request: SuggestionRequest, promptEchoCandidates: [String]
+    ) -> (text: String, removedLeadingNewline: Bool) {
         var normalized = text
+        var removedLeadingNewline = false
         for prompt in [request.prompt] + promptEchoCandidates {
             if !prompt.isEmpty, normalized.hasPrefix(prompt) {
                 normalized.removeFirst(prompt.count)
-                normalized = normalized.trimmingCharacters(in: .controlCharacters.union(.newlines))
+                // A later echoed prompt replaces the seam; only its trailing delimiter matters.
+                removedLeadingNewline = leadingWhitespaceContainsNewline(normalized)
+                if removedLeadingNewline, !request.isMultiLineEnabled {
+                    normalized = strippingLeadingFormatting(normalized, preserving: request.prefixText)
+                } else {
+                    normalized = normalized.trimmingCharacters(in: .controlCharacters.union(.newlines))
+                }
             }
         }
         if !request.prefixText.isEmpty, normalized.hasPrefix(request.prefixText) {
             normalized.removeFirst(request.prefixText.count)
+            // The newline preceded the echoed prefix, not its suffix (`sched` + `ule`). Any
+            // newline exposed by this removal is detected by the caller at the new seam.
+            removedLeadingNewline = false
         }
-        return normalized
+        return (normalized, removedLeadingNewline)
+    }
+
+    /// Tests each possible start before dropping formatting, so whitespace owned by an echoed
+    /// prefix survives (`PROMPT\n schedule` with prefix ` sched` must leave only `ule`).
+    private static func strippingLeadingFormatting(_ text: String, preserving prefix: String) -> String {
+        var remaining = text[...]
+        let formatting = CharacterSet.controlCharacters.union(.whitespacesAndNewlines)
+        while let first = remaining.first,
+              first.unicodeScalars.allSatisfy({ formatting.contains($0) }),
+              prefix.isEmpty || !remaining.hasPrefix(prefix) {
+            remaining.removeFirst()
+        }
+        return String(remaining)
+    }
+
+    /// Whether the first character after a flattened line break begins a token of its own: a word,
+    /// an opening bracket or quote, or a symbol such as "$" or an emoji. Closing, connecting and
+    /// other punctuation ("," "." "!" "-" "%") attaches to whatever precedes it, so it never earns a
+    /// space here. Straight quotes are opening by position: whitespace precedes them.
+    private static func startsNewToken(_ character: Character) -> Bool {
+        if character.isLetter || character.isNumber || character == "\"" || character == "'" {
+            return true
+        }
+        guard let scalar = character.unicodeScalars.first else { return false }
+        switch scalar.properties.generalCategory {
+        case .openPunctuation, .initialPunctuation, .mathSymbol, .currencySymbol, .modifierSymbol, .otherSymbol:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// `GhostSpaceBoundary` reads a leading straight quote as closing the word before the caret.
+    /// After a removed line break it can only open a quotation, so judge it as the typographic
+    /// opening quote; the seam's other rules (an unpaired quote or bracket before the caret) still apply.
+    private static func openingQuoteNormalized(_ text: String) -> String {
+        switch text.first {
+        case "\"": return "\u{201C}" + text.dropFirst()
+        case "'": return "\u{2018}" + text.dropFirst()
+        default: return text
+        }
+    }
+
+    /// Finds newline evidence even when spaces or tabs precede it in the leading formatting run.
+    private static func leadingWhitespaceContainsNewline(_ text: String) -> Bool {
+        let trimmedCharacters = CharacterSet.controlCharacters.union(.whitespacesAndNewlines)
+        return text.unicodeScalars.prefix(while: { trimmedCharacters.contains($0) })
+            .contains(where: { CharacterSet.newlines.contains($0) })
     }
 
     /// Names the most specific cause of an empty normalization outcome at the safety gate. The gate
@@ -327,8 +412,9 @@ enum SuggestionTextNormalizer {
     /// each sits on its own line or inline before the continuation. Only labels at the very start
     /// are stripped; a label appearing later in the text is left alone because by then it is far
     /// more likely to be real user content than echoed scaffolding.
-    private static func stripLeadingScaffoldingLabels(_ text: String) -> String {
+    private static func stripLeadingScaffoldingLabels(_ text: String) -> (text: String, removedLeadingNewline: Bool) {
         var working = text
+        var removedLeadingNewline = false
 
         while true {
             // Look past leading whitespace/newlines to find the first real token. We only commit to
@@ -338,8 +424,9 @@ enum SuggestionTextNormalizer {
             guard let label = labelsByLengthDescending.first(where: {
                 leading.range(of: $0, options: [.caseInsensitive, .anchored]) != nil
             }) else {
-                return working
+                return (working, removedLeadingNewline)
             }
+            removedLeadingNewline = removedLeadingNewline || leadingWhitespaceContainsNewline(working)
             working = String(leading.dropFirst(label.count))
         }
     }

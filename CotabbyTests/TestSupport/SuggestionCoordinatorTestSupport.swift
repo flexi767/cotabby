@@ -5,20 +5,19 @@ import XCTest
 
 /// Shared, recording test doubles for `SuggestionCoordinator` suites.
 ///
-/// `SuggestionCoordinatorAcceptanceTests` predates this file and keeps its own private stubs;
-/// new coordinator suites (prediction, input, lifecycle) build on these so the protocol surface
-/// is mocked once. Every double records what the coordinator asked of it, because most of the
-/// pipeline's contracts are about *which* boundary was poked, not return values.
+/// Every coordinator suite builds on these so the protocol surface is mocked once. Each double
+/// records what the coordinator asked of it, because most of the pipeline's contracts are about
+/// *which* boundary was poked, not return values.
 @MainActor
 final class RigPermissionProvider: SuggestionPermissionProviding {
-    var inputMonitoringGranted = true
+    var accessibilityGranted = true
     var screenRecordingGranted = true
 
-    let inputSubject = PassthroughSubject<Bool, Never>()
+    let accessibilitySubject = PassthroughSubject<Bool, Never>()
     let screenSubject = PassthroughSubject<Bool, Never>()
 
-    var inputMonitoringGrantedPublisher: AnyPublisher<Bool, Never> {
-        inputSubject.eraseToAnyPublisher()
+    var accessibilityGrantedPublisher: AnyPublisher<Bool, Never> {
+        accessibilitySubject.eraseToAnyPublisher()
     }
 
     var screenRecordingGrantedPublisher: AnyPublisher<Bool, Never> {
@@ -113,8 +112,10 @@ final class RigOverlayController: SuggestionOverlayControlling {
     /// or a lagging host caret: it records the text as held and leaves `state` on the previous
     /// presentation. `landHeldPresentation()` then applies it, as the capture callback would.
     var defersPresentations = false
-    private(set) var heldPresentationText: String?
-    private var heldGeometry: SuggestionOverlayGeometry?
+    /// One value, so a held text can never be reported without the geometry it would land with.
+    private var heldPresentation: (text: String, geometry: SuggestionOverlayGeometry)?
+
+    var heldPresentationText: String? { heldPresentation?.text }
 
     init(state: OverlayState = .hidden(reason: "initial")) {
         self.state = state
@@ -128,28 +129,25 @@ final class RigOverlayController: SuggestionOverlayControlling {
     func showSuggestion(_ text: String, geometry: SuggestionOverlayGeometry) {
         shownTexts.append(text)
         if defersPresentations {
-            heldPresentationText = text
-            heldGeometry = geometry
+            heldPresentation = (text, geometry)
             return
         }
-        heldPresentationText = nil
+        heldPresentation = nil
         state = .visible(text: text, geometry: geometry, mode: .inline)
         onStateChange?(state)
     }
 
     /// Applies the held presentation, the way the real controller's capture callback re-runs it.
     func landHeldPresentation() {
-        guard let text = heldPresentationText, let geometry = heldGeometry else { return }
-        heldPresentationText = nil
-        heldGeometry = nil
-        state = .visible(text: text, geometry: geometry, mode: .inline)
+        guard let held = heldPresentation else { return }
+        heldPresentation = nil
+        state = .visible(text: held.text, geometry: held.geometry, mode: .inline)
         onStateChange?(state)
     }
 
     func hide(reason: String) {
         hideReasons.append(reason)
-        heldPresentationText = nil
-        heldGeometry = nil
+        heldPresentation = nil
         state = .hidden(reason: reason)
         onStateChange?(state)
     }
@@ -254,15 +252,15 @@ final class RigVisualContextCoordinator: VisualContextCoordinating {
     var onInjectedContextReady: ((FocusedInputIdentity) -> Void)?
     var refreshContextProvider: (() -> FocusedInputSnapshot?)?
     private(set) var startedSessions: [FocusedInputSnapshot] = []
-    private(set) var cancelCalls: [Bool] = []
+    private(set) var cancelCount = 0
     var excerptValue: String?
 
     func startSessionIfNeeded(for snapshotContext: FocusedInputSnapshot, configuration: VisualContextConfiguration) {
         startedSessions.append(snapshotContext)
     }
 
-    func cancel(resetState: Bool) {
-        cancelCalls.append(resetState)
+    func cancel() {
+        cancelCount += 1
     }
 
     func excerpt(for context: FocusedInputContext) -> String? {
@@ -287,14 +285,20 @@ struct CoordinatorRig {
     let clipboardFilter: RigClipboardFilter
     let visualContext: RigVisualContextCoordinator
     let interactionState: SuggestionInteractionState
-}
 
-// App-hosted tests on macOS 15 can over-release @MainActor instances in Swift's
-// back-deployed isolated-deinit shim. Keep the stopped fixture graph alive, as the
-// focus/state suites already do; each test must still stop its coordinator so tasks
-// and subscriptions cannot escape into the next test. Production ownership is unchanged.
-@MainActor
-private var retainedCoordinatorRigs: [CoordinatorRig] = []
+    /// Replaces the focused field without publishing a focus event, mimicking a host that has
+    /// updated AX before Cotabby's poll or publisher notices.
+    func setFocusedInput(_ raw: FocusedInputSnapshot, capability: FocusCapability = .supported) {
+        focusProvider.snapshot = CotabbyTestFixtures.focusSnapshot(for: raw, capability: capability)
+    }
+
+    /// Replaces the focused field and emits it on the focus publisher, the path a real focus
+    /// change or polled text change takes into the coordinator.
+    func publishFocusedInput(_ raw: FocusedInputSnapshot, capability: FocusCapability = .supported) {
+        setFocusedInput(raw, capability: capability)
+        focusProvider.snapshotSubject.send(focusProvider.snapshot)
+    }
+}
 
 @MainActor
 func makeCoordinatorRig(
@@ -306,12 +310,7 @@ func makeCoordinatorRig(
     generationEngine: (any SuggestionGenerating)? = nil,
     configuration: SuggestionConfiguration = .standard
 ) -> CoordinatorRig {
-    let focusSnapshot = FocusSnapshot(
-        applicationName: snapshot.applicationName,
-        bundleIdentifier: snapshot.bundleIdentifier,
-        capability: capability,
-        context: snapshot
-    )
+    let focusSnapshot = CotabbyTestFixtures.focusSnapshot(for: snapshot, capability: capability)
     let permissionProvider = RigPermissionProvider()
     let lowPowerModeProvider = RigLowPowerModeProvider(isLowPowerModeEnabled: lowPowerModeEnabled)
     let focusProvider = RigFocusProvider(snapshot: focusSnapshot)
@@ -339,15 +338,15 @@ func makeCoordinatorRig(
         interactionState: interactionState,
         workController: SuggestionWorkController(),
         configuration: configuration,
-        spellChecker: CurrentWordSpellChecker(),
+        // Pinned to English: the replays assert English corrections, which must not follow the
+        // locale of the machine running the tests.
+        spellChecker: CurrentWordSpellChecker(language: "en"),
         symSpellCorrector: SymSpellCorrector(preloadLanguage: nil),
-        qualityMetricsStore: SuggestionQualityMetricsStore(
-            userDefaults: UserDefaults(suiteName: TestDefaults.uniqueSuiteName("CotabbyTests.rig.quality.")) ?? .standard
-        ),
+        qualityMetricsStore: SuggestionQualityMetricsStore(userDefaults: IsolatedUserDefaults.make()),
         // Per-rig defaults suite: phrase memory persists, and a test must never learn from (or write
         // into) the phrases of whoever is running the suite.
         phraseMemoryStore: PhraseMemoryStore(
-            defaults: UserDefaults(suiteName: TestDefaults.uniqueSuiteName("CotabbyTests.rig.phrases.")) ?? .standard
+            defaults: IsolatedUserDefaults.make()
         ),
         personalWordStore: PersonalWordStore(
             fileURL: FileManager.default.temporaryDirectory
@@ -356,11 +355,11 @@ func makeCoordinatorRig(
         // Same isolation for the usage log: its own defaults suite (so it starts off) and a file in
         // the test's temporary directory, never the app's real log.
         suggestionUsageLog: SuggestionUsageLog(
-            userDefaults: UserDefaults(suiteName: TestDefaults.uniqueSuiteName("CotabbyTests.rig.usage.")) ?? .standard,
+            userDefaults: IsolatedUserDefaults.make(),
             fileURL: FileManager.default.temporaryDirectory
                 .appendingPathComponent("CotabbyTests-usage-\(UUID().uuidString).jsonl")
         ),
-        userDefaults: UserDefaults(suiteName: TestDefaults.uniqueSuiteName("CotabbyTests.rig.")) ?? .standard
+        userDefaults: IsolatedUserDefaults.make()
     )
     let rig = CoordinatorRig(
         coordinator: coordinator,
@@ -377,8 +376,9 @@ func makeCoordinatorRig(
         visualContext: visualContext,
         interactionState: interactionState
     )
-    retainedCoordinatorRigs.append(rig)
-    return rig
+    // Each test must still stop its coordinator (see `SuggestionCoordinatorRigTestCase`): a retained
+    // rig's tasks and subscriptions would otherwise outlive the test.
+    return TestLifetime.retain(rig)
 }
 
 /// Polls a main-actor condition until it holds or the timeout elapses, yielding to the run loop

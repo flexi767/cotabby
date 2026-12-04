@@ -52,15 +52,6 @@ nonisolated enum CompletionSeamGuard {
         case inventedNumber
     }
 
-    /// Streaming must not expose the first generated word until it is complete enough to assess.
-    /// The coordinator memoizes spelling by the exact assembled word, not a blanket permission
-    /// for all later partials. Changed letters must be assessed again.
-    enum StreamedLeadingWordVerdict: Equatable {
-        case wait
-        case allow
-        case suppress
-    }
-
     /// Identical punctuation/symbol characters in a row that count as junk when freshly introduced.
     private static let junkRunLength = 4
 
@@ -104,24 +95,6 @@ nonisolated enum CompletionSeamGuard {
         return .allow
     }
 
-    /// Leading-word half of the streaming guard. Incomplete first words remain buffered; testing a
-    /// prefix such as `ecr` would create false positives and repeating the lookup on every token
-    /// would put an AppKit/XPC call on the hot streaming path.
-    static func streamedLeadingWordVerdict(
-        precedingText: String,
-        completion: String,
-        spellingAssessment: (String) -> SpellingAssessment,
-        corrections: (String) -> [String] = { _ in [] }
-    ) -> StreamedLeadingWordVerdict {
-        switch presentation(precedingText: precedingText, completion: completion,
-                            isFinal: false, spellingAssessment: spellingAssessment,
-                            corrections: corrections) {
-        case .wait: return .wait
-        case .suppress: return .suppress
-        case .show: return .allow
-        }
-    }
-
     /// One decision is consumed by the streaming, final, and cached-result paths. `wordOnly`
     /// records conservative lexical evidence, not a calibrated model probability: an unknown
     /// joined word can offer its ending without endorsing the following phrase.
@@ -131,19 +104,12 @@ nonisolated enum CompletionSeamGuard {
         case show(text: String, wordOnly: Bool)
     }
 
-    static func verdict(
-        precedingText: String, completion: String,
-        spellingAssessment: (String) -> SpellingAssessment,
-        corrections: (String) -> [String] = { _ in [] }
-    ) -> Verdict {
-        switch presentation(precedingText: precedingText, completion: completion,
-                            isFinal: true, spellingAssessment: spellingAssessment,
-                            corrections: corrections) {
-        case let .suppress(reason): return reason
-        case .show, .wait: return .allow
-        }
-    }
-
+    /// Streaming must not expose the first generated word until it is complete enough to assess:
+    /// testing a prefix such as `ecr` would create false positives, so incomplete first words
+    /// return `.wait`. The coordinator memoizes spelling by the exact assembled word, not as a
+    /// blanket permission for later partials, which keeps the AppKit/XPC lookup off the hot path
+    /// while changed letters are still assessed again.
+    ///
     /// `corrections` supplies the checker's single-word guesses for a word. It is consulted only
     /// for the sentence-initial capital rule, and its empty default leaves that rule off, so
     /// callers that cannot offer guesses keep the ending-only presentation for capitalized joins.
@@ -185,7 +151,14 @@ nonisolated enum CompletionSeamGuard {
         }
         if !isFinal {
             switch leadingWordProbe(precedingText: precedingText, completion: completion) {
-            case .incomplete, .candidate(_, isComplete: false): return .wait
+            case .incomplete: return .wait
+            case let .candidate(word, isComplete: false):
+                // Same early show as a mid-word ending: a first word that is already a known
+                // dictionary word need not wait a decode step to prove it ended. A trailing
+                // apostrophe or hyphen (`does'`) may still join more letters, so it keeps waiting,
+                // and only a known word is ever shown early; nothing is suppressed on a prefix.
+                guard !CaretWordContext.isConnector(completion.last ?? " "),
+                      word.count >= minimumSeamWordLength, spellingAssessment(word) == .known else { return .wait }
             case .notApplicable, .candidate: break
             }
         }
@@ -205,7 +178,13 @@ nonisolated enum CompletionSeamGuard {
         let following = completion.dropFirst(ending.count).first
         guard following?.isNumber != true, following != "_" else { return nil }
         if !isFinal && (ending.count == completion.count || ending.last.map(CaretWordContext.isConnector) == true) {
-            return .wait
+            // The word may still be arriving. Waiting for the next token to prove it ended costs a
+            // whole decode step (~15-20 ms) before anything is visible, so a stream whose word is
+            // already a known dictionary word shows now; a longer word it turns into later
+            // (`Monday` -> `Mondays`) only extends the ghost. Fragments and connector endings wait.
+            guard ending.count == completion.count, !CaretWordContext.isConnector(ending.last ?? " "),
+                  (prefix + ending).count >= minimumSeamWordLength,
+                  spellingAssessment(prefix + ending) == .known else { return .wait }
         }
         let word = prefix + ending
         let assessment = spellingAssessment(word)

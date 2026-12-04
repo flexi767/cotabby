@@ -5,22 +5,23 @@ import Foundation
 /// state is reconciled against a buffered suggestion tail and how acceptance chunks are chosen.
 ///
 /// Architectural role:
-/// `SuggestionCoordinator` owns mutable session state. This file owns the deterministic rules for
+/// `SuggestionInteractionState` owns the mutable session state. This file owns the deterministic rules for
 /// transforming that state when new editor input arrives.
+
+/// How far the live field moved through the suggestion since the last reconciliation. Whether
+/// that exhausted it is read from the reconciled session, and the wording for logs is the
+/// coordinator's.
 struct SuggestionSessionAdvancement: Equatable, Sendable {
-    let stage: String
-    let message: String
-    let exhaustionStage: String
-    let exhaustionMessage: String
+    let advancedBy: Int
 }
 
 enum SuggestionSessionReconciliation: Equatable, Sendable {
-    /// `nextPendingInsertionConsumedCount` carries the updated AX-lag sentinel back to the
-    /// coordinator. The reconciler derives it, but the coordinator remains the owner of storage.
+    /// `nextLag` carries the updated publication lag back to its owner. The reconciler derives
+    /// it; `SuggestionInteractionState` stores it.
     case valid(
         session: ActiveSuggestionSession,
         advancement: SuggestionSessionAdvancement?,
-        nextPendingInsertionConsumedCount: Int?
+        nextLag: HostPublicationLag
     )
     case invalid(String)
 }
@@ -49,19 +50,39 @@ enum SuggestionSessionReconciler {
         return session.advancing(by: typedCharacters.count)
     }
 
-    /// Reconciles the active suggestion session with live AX editor state while preserving the
-    /// current lag-tolerance sentinel for recently injected text.
+    /// Reconciles the active suggestion session with live AX editor state, tolerating the text
+    /// the host is still known to owe (`lag`) and reporting what it owes afterwards.
     static func reconcile(
         session: ActiveSuggestionSession,
         with liveContext: FocusedInputContext,
-        pendingInsertionConsumedCount: Int?,
-        pendingTypedConsumedRange: Range<Int>? = nil
+        lag: HostPublicationLag
     ) -> SuggestionSessionReconciliation {
-        let isAwaitingInsertedTextSync = pendingInsertionConsumedCount == session.consumedCharacterCount
+        switch reconcileText(session: session, with: liveContext, lag: lag) {
+        case let .valid(reconciledSession, advancement, nextLag):
+            return .valid(
+                session: reconciledSession,
+                advancement: advancement,
+                nextLag: nextLag.retiringPublishedTypedInput(in: liveContext, session: reconciledSession)
+            )
+        case let .invalid(reason):
+            return .invalid(reason)
+        }
+    }
+
+    private static func reconcileText(
+        session: ActiveSuggestionSession,
+        with liveContext: FocusedInputContext,
+        lag: HostPublicationLag
+    ) -> SuggestionSessionReconciliation {
+        // The synthetic-insert window only covers the insert it was armed for: once the session
+        // has moved past that consumed count, a stale snapshot is no longer explained by it.
+        let isAwaitingInsertedTextSync = lag == .awaitingSyntheticInsert(consumedCount: session.consumedCharacterCount)
 
         // Text may be identical in two conversations. Validate the writing session before even
         // the post-insertion AX-lag tolerance, which must never authorize a different target.
-        guard liveContext.sessionIdentity == session.baseContext.sessionIdentity else {
+        // `continues`, not `==`: a surface fact the live poll failed to read is not a new target
+        // (see `FocusedInputSessionIdentity.continues`).
+        guard liveContext.sessionIdentity.continues(session.baseContext.sessionIdentity) else {
             return .invalid("Overlay hidden because the focused field changed.")
         }
 
@@ -69,41 +90,42 @@ enum SuggestionSessionReconciler {
             return .invalid("Overlay hidden because text is selected.")
         }
 
+        let text = ComparedText(session: session, liveContext: liveContext)
+
         if let trailingTextReconciliation = reconcileTrailingText(
+            text: text,
             session: session,
-            liveContext: liveContext,
-            pendingInsertionConsumedCount: pendingInsertionConsumedCount,
+            lag: lag,
             isAwaitingInsertedTextSync: isAwaitingInsertedTextSync
         ) {
             return trailingTextReconciliation
         }
 
         if let prefixReconciliation = reconcilePrefixAnchor(
+            text: text,
             session: session,
-            liveContext: liveContext,
-            pendingInsertionConsumedCount: pendingInsertionConsumedCount,
+            lag: lag,
             isAwaitingInsertedTextSync: isAwaitingInsertedTextSync
         ) {
             return prefixReconciliation
         }
 
-        var nextPendingInsertionConsumedCount = pendingInsertionConsumedCount
+        var nextLag = lag
         let consumedSuffix = String(
-            Self.spaceNormalized(liveContext.precedingText).dropFirst(session.baseContext.precedingText.count)
+            Self.spaceNormalized(text.livePreceding).dropFirst(text.basePreceding.count)
         )
         if let consumedTextReconciliation = reconcileConsumedSuggestionText(
             session: session,
             consumedSuffix: consumedSuffix,
-            pendingInsertionConsumedCount: pendingInsertionConsumedCount,
+            lag: lag,
             isAwaitingInsertedTextSync: isAwaitingInsertedTextSync
         ) {
             return consumedTextReconciliation
         }
 
-        // AX caught up (or never lagged) — clear the sentinel.
-        if nextPendingInsertionConsumedCount != nil,
-           consumedSuffix.count >= session.consumedCharacterCount {
-            nextPendingInsertionConsumedCount = nil
+        // AX caught up with the synthetic insert.
+        if case .awaitingSyntheticInsert = lag, consumedSuffix.count >= session.consumedCharacterCount {
+            nextLag = .settled
         }
 
         guard consumedSuffix.count >= session.consumedCharacterCount else {
@@ -111,20 +133,15 @@ enum SuggestionSessionReconciler {
             // is therefore expected until that character publishes. Unlike synthetic insertion,
             // ordinary typing never excuses a changed prefix, suffix, selection, or focus event:
             // all those guards have already passed before this narrowly scoped tolerance applies.
-            if pendingTypedConsumedRange?.upperBound == session.consumedCharacterCount,
-               pendingTypedConsumedRange?.contains(consumedSuffix.count) == true,
+            if case let .awaitingTypedInput(unpublished) = lag,
+               unpublished.upperBound == session.consumedCharacterCount,
+               unpublished.contains(consumedSuffix.count),
                liveContext.focusChangeSequence == session.baseContext.focusChangeSequence {
-                return tolerateTransientPostInsertionLag(
-                    session: session,
-                    pendingInsertionConsumedCount: pendingInsertionConsumedCount
-                )
+                return tolerateTransientPostInsertionLag(session: session, lag: lag)
             }
             // Same AX lag protection: if we just Tab-inserted, the preceding text hasn't updated yet.
             if isAwaitingInsertedTextSync {
-                return tolerateTransientPostInsertionLag(
-                    session: session,
-                    pendingInsertionConsumedCount: pendingInsertionConsumedCount
-                )
+                return tolerateTransientPostInsertionLag(session: session, lag: lag)
             }
 
             return .invalid("Overlay hidden because the active suggestion was partially undone.")
@@ -135,36 +152,83 @@ enum SuggestionSessionReconciler {
             return .valid(
                 session: reconciledSession,
                 advancement: nil,
-                nextPendingInsertionConsumedCount: nextPendingInsertionConsumedCount
+                nextLag: nextLag
             )
         }
 
-        let advancedBy = consumedSuffix.count - session.consumedCharacterCount
-        let advancement = SuggestionSessionAdvancement(
-            stage: reconciledSession.isExhausted ? "session-exhausted" : "session-reconciled",
-            message: reconciledSession.isExhausted
-                ? "The live field state caught up with the fully consumed suggestion."
-                : "The live field state consumed \(advancedBy) additional suggestion characters.",
-            exhaustionStage: "session-exhausted",
-            exhaustionMessage: "The live field state fully consumed the active suggestion."
-        )
-
         return .valid(
             session: reconciledSession,
-            advancement: advancement,
-            nextPendingInsertionConsumedCount: nextPendingInsertionConsumedCount
+            advancement: SuggestionSessionAdvancement(
+                advancedBy: consumedSuffix.count - session.consumedCharacterCount
+            ),
+            nextLag: nextLag
         )
     }
 
+    /// The text the session is compared on: the field's text before and after the caret, at the
+    /// suggestion's start and now. A terminal screen (`TerminalAppDetector.isTerminalScreenField`)
+    /// is one field holding the whole screen, so it is compared on the caret's own line only: the
+    /// rest of the screen redraws by itself (a status line's counters, a spinner, agent output),
+    /// and comparing it dropped the suggestion on every redraw, a few hundred milliseconds after
+    /// it appeared.
+    struct ComparedText: Equatable {
+        let basePreceding: String
+        let livePreceding: String
+        let baseTrailing: String
+        let liveTrailing: String
+
+        init(session: ActiveSuggestionSession, liveContext: FocusedInputContext) {
+            let base = session.baseContext
+            guard TerminalAppDetector.isTerminalScreenField(bundleIdentifier: liveContext.bundleIdentifier) else {
+                basePreceding = base.precedingText
+                livePreceding = liveContext.precedingText
+                baseTrailing = base.trailingText
+                liveTrailing = liveContext.trailingText
+                return
+            }
+            basePreceding = Self.lineBeforeCaret(base.precedingText)
+            livePreceding = Self.lineBeforeCaret(liveContext.precedingText)
+            baseTrailing = Self.lineAfterCaret(base.trailingText)
+            liveTrailing = Self.lineAfterCaret(liveContext.trailingText)
+        }
+
+        /// The caret line's text before the caret: everything after the last line break.
+        static func lineBeforeCaret(_ precedingText: String) -> String {
+            guard let lineBreak = precedingText.lastIndex(of: "\n") else { return precedingText }
+            return String(precedingText[precedingText.index(after: lineBreak)...])
+        }
+
+        /// The caret line's text after the caret, up to the next line break, without the blank
+        /// cells that pad it. A terminal row is a fixed width of cells, so the blanks after the
+        /// caret shrink by one with every inserted character (measured: 183 -> 176 after a
+        /// 7-character Tab accept on a 230-column prompt line) without any text after the caret
+        /// changing. The blanks are trailing, or a gap before right-aligned text (a shell's right
+        /// prompt), so trailing blanks go and any run of them reads as one space. A single space
+        /// between words stays: `foo bar` becoming `foobar` is an edit after the caret.
+        static func lineAfterCaret(_ trailingText: String) -> String {
+            let line = trailingText.firstIndex(of: "\n").map { trailingText[..<$0] } ?? trailingText[...]
+            var compared = ""
+            var pendingBlank = false
+            for character in line {
+                if character.isWhitespace {
+                    pendingBlank = true
+                    continue
+                }
+                if pendingBlank { compared.append(" ") }
+                pendingBlank = false
+                compared.append(character)
+            }
+            return compared
+        }
+    }
+
+    /// Keeps the session and the lag exactly as they were: the snapshot is older than the text
+    /// the session already counts, so it proves nothing about either.
     private static func tolerateTransientPostInsertionLag(
         session: ActiveSuggestionSession,
-        pendingInsertionConsumedCount: Int?
+        lag: HostPublicationLag
     ) -> SuggestionSessionReconciliation {
-        .valid(
-            session: session,
-            advancement: nil,
-            nextPendingInsertionConsumedCount: pendingInsertionConsumedCount
-        )
+        .valid(session: session, advancement: nil, nextLag: lag)
     }
 
     /// Text with every non-breaking space read as a plain space. Chromium's contenteditable stores
@@ -178,12 +242,12 @@ enum SuggestionSessionReconciler {
     }
 
     private static func reconcileTrailingText(
+        text: ComparedText,
         session: ActiveSuggestionSession,
-        liveContext: FocusedInputContext,
-        pendingInsertionConsumedCount: Int?,
+        lag: HostPublicationLag,
         isAwaitingInsertedTextSync: Bool
     ) -> SuggestionSessionReconciliation? {
-        guard spaceNormalized(liveContext.trailingText) != spaceNormalized(session.baseContext.trailingText) else {
+        guard spaceNormalized(text.liveTrailing) != spaceNormalized(text.baseTrailing) else {
             return nil
         }
 
@@ -191,25 +255,22 @@ enum SuggestionSessionReconciler {
         // text snapshot catches up. Right after Tab insertion that makes the trailing-text slice
         // look changed even though the active suggestion tail is still valid.
         if isAwaitingInsertedTextSync,
-           spaceNormalized(liveContext.precedingText).hasPrefix(spaceNormalized(session.baseContext.precedingText)) {
-            return tolerateTransientPostInsertionLag(
-                session: session,
-                pendingInsertionConsumedCount: pendingInsertionConsumedCount
-            )
+           spaceNormalized(text.livePreceding).hasPrefix(spaceNormalized(text.basePreceding)) {
+            return tolerateTransientPostInsertionLag(session: session, lag: lag)
         }
 
-        let before = (session.baseContext.trailingText as NSString).length
-        let after = (liveContext.trailingText as NSString).length
+        let before = (text.baseTrailing as NSString).length
+        let after = (text.liveTrailing as NSString).length
         return .invalid("Overlay hidden because text after the caret changed (\(before) -> \(after) chars).")
     }
 
     private static func reconcilePrefixAnchor(
+        text: ComparedText,
         session: ActiveSuggestionSession,
-        liveContext: FocusedInputContext,
-        pendingInsertionConsumedCount: Int?,
+        lag: HostPublicationLag,
         isAwaitingInsertedTextSync: Bool
     ) -> SuggestionSessionReconciliation? {
-        guard !spaceNormalized(liveContext.precedingText).hasPrefix(spaceNormalized(session.baseContext.precedingText)) else {
+        guard !spaceNormalized(text.livePreceding).hasPrefix(spaceNormalized(text.basePreceding)) else {
             return nil
         }
 
@@ -217,10 +278,7 @@ enum SuggestionSessionReconciler {
         // prefix before the caret still reflects the pre-insertion snapshot. In that case we wait
         // for AX to settle instead of eagerly killing the session.
         if isAwaitingInsertedTextSync {
-            return tolerateTransientPostInsertionLag(
-                session: session,
-                pendingInsertionConsumedCount: pendingInsertionConsumedCount
-            )
+            return tolerateTransientPostInsertionLag(session: session, lag: lag)
         }
 
         return .invalid("Overlay hidden because text before the caret no longer matches the suggestion anchor.")
@@ -229,7 +287,7 @@ enum SuggestionSessionReconciler {
     private static func reconcileConsumedSuggestionText(
         session: ActiveSuggestionSession,
         consumedSuffix: String,
-        pendingInsertionConsumedCount: Int?,
+        lag: HostPublicationLag,
         isAwaitingInsertedTextSync: Bool
     ) -> SuggestionSessionReconciliation? {
         guard !spaceNormalized(session.fullText).hasPrefix(consumedSuffix) else {
@@ -239,10 +297,7 @@ enum SuggestionSessionReconciler {
         // If we just inserted via Tab, AX may still show stale text. Trust the sentinel for one
         // reconciliation cycle instead of invalidating the whole session.
         if isAwaitingInsertedTextSync {
-            return tolerateTransientPostInsertionLag(
-                session: session,
-                pendingInsertionConsumedCount: pendingInsertionConsumedCount
-            )
+            return tolerateTransientPostInsertionLag(session: session, lag: lag)
         }
 
         return .invalid("Overlay hidden because typed text diverged from the active suggestion.")

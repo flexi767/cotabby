@@ -5,8 +5,8 @@ import os
 /// File overview:
 /// Centralizes Cotabby's developer-only runtime switches.
 ///
-/// Passing `-cotabby-debug` opts into local logs and screenshot/OCR captures. On-screen overlays
-/// have a separate, default-off setting so a development session can keep logging quietly.
+/// Passing `-cotabby-debug` opts into local logs; screen captures need a second argument
+/// (`captureArtifactsLaunchArgument`). On-screen overlays have a separate, default-off setting so a development session can keep logging quietly.
 nonisolated enum CotabbyDebugOptions {
     static let launchArgument = "-cotabby-debug"
 
@@ -24,27 +24,47 @@ nonisolated enum CotabbyDebugOptions {
         ProcessInfo.processInfo.arguments.contains(launchArgument)
     }
 
-    /// Whether this process may write capture artifacts into `~/Desktop` (the screenshot/OCR dumps
-    /// and the Chromium AX tree dump). `-cotabby-debug` alone is not enough: the scheme's test
-    /// action runs with `shouldUseLaunchSchemeArgsEnv = YES`, so it inherits that argument and a
-    /// plain `xcodebuild test` began writing synthetic capture files into the user's Desktop
-    /// folder. Worse, on a bundle path macOS holds no Desktop consent for — a fresh worktree's test
-    /// host — the first directory enumeration blocks on the consent gate with no visible prompt,
-    /// which wedged a test run for 26 minutes at 0% CPU. Logging and the file sinks are unaffected.
-    static var isWritingDesktopCaptureArtifacts: Bool {
-        isEnabled && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+    /// Second opt-in, next to `-cotabby-debug`, for files that copy what is on screen: the
+    /// screenshot/OCR captures and the Chromium AX tree dump, which hold whole pages and their
+    /// fields. The development schemes pass `-cotabby-debug` on every run, so it alone must not
+    /// collect them.
+    static let captureArtifactsLaunchArgument = "-cotabby-capture-artifacts"
+
+    /// Whether this process may write those capture files (into `captureArtifactsDirectory`).
+    static var isWritingCaptureArtifacts: Bool {
+        writesCaptureArtifacts(
+            arguments: ProcessInfo.processInfo.arguments,
+            environment: ProcessInfo.processInfo.environment
+        )
+    }
+
+    /// Both launch arguments, and never under XCTest: the scheme's test action inherits the run
+    /// action's arguments, and a test run must not leave synthetic captures among real ones.
+    static func writesCaptureArtifacts(arguments: [String], environment: [String: String]) -> Bool {
+        arguments.contains(launchArgument)
+            && arguments.contains(captureArtifactsLaunchArgument)
+            && environment["XCTestConfigurationFilePath"] == nil
+    }
+
+    /// `~/Library/Logs/<app>/captures`, beside the JSONL logs, so one folder holds everything debug
+    /// mode keeps. Never the Desktop, which cloud sync and screen sharing expose.
+    static var captureArtifactsDirectory: URL? {
+        guard let libraryURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let bundleName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? "Cotabby"
+        return libraryURL.appendingPathComponent("Logs/\(bundleName)/captures", isDirectory: true)
     }
 
     /// The swift-log floor applied to the always-on `OSLogHandler` and the debug-only file sinks.
     ///
     /// swift-log only skips evaluating a log call's `@autoclosure` message (and building its
-    /// metadata) when the handler's `logLevel` is strictly greater than the call's level. The
-    /// handlers previously hardcoded `.trace`, so *every* `.debug`/`.trace` call on the hot path
-    /// (one per keystroke: focus snapshots, routing, generation boundaries) still built its message
-    /// string and metadata dictionary even in release builds where nothing consumed it. That is
-    /// wasted CPU and energy, and it quietly inflates any on-device energy measurement. Defaulting
-    /// the floor to `.info` makes those hot-path calls genuinely free unless verbose logging is
-    /// explicitly requested.
+    /// metadata) when the handler's `logLevel` is strictly greater than the call's level. With a
+    /// `.trace` floor, *every* `.debug`/`.trace` call on the hot path (one per keystroke: focus
+    /// snapshots, routing, generation boundaries) would build its message string and metadata
+    /// dictionary even in release builds where nothing consumes it, wasting CPU and energy and
+    /// quietly inflating any on-device energy measurement. An `.info` default makes those calls
+    /// free unless verbose logging is explicitly requested.
     ///
     /// Precedence, highest first:
     /// 1. `COTABBY_LOG_LEVEL=<trace|debug|info|notice|warning|error|critical>` — explicit override,
@@ -121,13 +141,13 @@ nonisolated enum CotabbyLogger {
             "min_log_level": .string(CotabbyDebugOptions.minimumLogLevel.rawValue),
             "file_sinks": .stringConvertible(fileSinksInstalled)
         ]
-        // Only touch the file writers when sinks are actually installed: referencing `.shared` opens
+        // Only touch the file writers when sinks are actually installed: referencing a shared writer opens
         // the on-disk handle, which must never happen in the default (no-sink) configuration.
         if fileSinksInstalled {
-            if let path = FileLogWriter.shared.fileURL?.path {
+            if let path = JSONLFileWriter.events.fileURL?.path {
                 metadata["event_log"] = .string(path)
             }
-            if let path = LLMIOFileWriter.shared.fileURL?.path {
+            if let path = JSONLFileWriter.llmIO.fileURL?.path {
                 metadata["llm_io_log"] = .string(path)
             }
         }
@@ -144,6 +164,13 @@ nonisolated enum CotabbyLogger {
     /// Full prompts and completions, one structured JSON record per generation. Writes to
     /// `~/Library/Logs/Cotabby/llm-io.jsonl` only when `-cotabby-debug` is set.
     static let llmIO = Logger(label: llmIOLabel)
+
+    /// `com.cotabby.runtime` → `runtime`. Console.app and the JSONL `category` field both use this,
+    /// so one filter finds the same component in either place.
+    static func category(forLabel label: String) -> String {
+        let parts = label.split(separator: ".", maxSplits: 2)
+        return parts.count > 2 ? String(parts[2]) : label
+    }
 }
 
 /// Bridges swift-log into Apple's Unified Logging so every log line appears in Console.app
@@ -155,7 +182,7 @@ struct OSLogHandler: LogHandler {
     private let osLogger: os.Logger
 
     /// Apple's convention: `subsystem` is the app-wide identifier (constant for all loggers),
-    /// `category` is the per-component label. This way Console.app can filter all Tabby output
+    /// `category` is the per-component label. This way Console.app can filter all Cotabby output
     /// with one subsystem while still distinguishing components by category.
     private static let subsystem = "com.cotabby.app"
 
@@ -164,9 +191,7 @@ struct OSLogHandler: LogHandler {
     /// is what lets swift-log skip per-keystroke `.debug`/`.trace` calls before they allocate.
     init(label: String, logLevel: Logging.Logger.Level = CotabbyDebugOptions.minimumLogLevel) {
         self.logLevel = logLevel
-        let parts = label.split(separator: ".", maxSplits: 2)
-        let category = parts.count > 2 ? String(parts[2]) : label
-        osLogger = os.Logger(subsystem: Self.subsystem, category: category)
+        osLogger = os.Logger(subsystem: Self.subsystem, category: CotabbyLogger.category(forLabel: label))
     }
 
     subscript(metadataKey key: String) -> Logging.Logger.Metadata.Value? {

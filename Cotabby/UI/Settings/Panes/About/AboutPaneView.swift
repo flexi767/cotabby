@@ -2,9 +2,9 @@ import AppKit
 import SwiftUI
 
 /// File overview:
-/// "About" detail pane of the redesigned Settings window. Consolidates what used to live across
-/// three legacy sections (header, support CTA, uninstall) plus a new Acknowledgements modal that
-/// lists the third-party packages Cotabby ships with.
+/// "About" detail pane: the version header with the update check, the support call to action,
+/// project links, uninstall instructions, and an Acknowledgements sheet listing the third-party
+/// packages Cotabby ships with.
 struct AboutPaneView: View {
     let appUpdateManager: AppUpdateManager
 
@@ -121,9 +121,8 @@ struct AboutPaneView: View {
 
     /// The app bundle is the canonical source for human-facing version text.
     private var appVersionText: String {
-        let shortVersion =
-            Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        let shortVersion = Bundle.main.cotabbyShortVersion
+        let buildNumber = Bundle.main.cotabbyBuildNumber
 
         switch (shortVersion, buildNumber) {
         case (let shortVersion?, let buildNumber?) where shortVersion != buildNumber:

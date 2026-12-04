@@ -22,7 +22,7 @@ import Security
 /// registration to this running process and it disappears when Cotabby quits.
 ///
 /// Trust: parsing a font is parsing untrusted input, and Cotabby is unsandboxed and holds
-/// Accessibility, Input Monitoring and Screen Recording. Both the font name a host reports and the
+/// Accessibility and Screen Recording. Both the font name a host reports and the
 /// files in its bundle are under that host's control, so an arbitrary focused app must never be able
 /// to hand its fonts to CoreText inside this process. Fonts are therefore loaded only from hosts on a
 /// short allowlist, and only after the bundle on disk passes a code-signing requirement that pins
@@ -70,8 +70,21 @@ actor HostFontRegistry {
         "Contents/Resources/Fonts"
     ]
 
-    /// Per host bundle: lowercased face name -> file that vends it. Keyed by the bundle's file URL
-    /// rather than its identifier, because two copies of an app can share an identifier.
+    /// What is known about one host bundle. A bundle with no entry has not been looked at yet; each
+    /// of these is final for the process's life, so the signature is checked and the font
+    /// directories are read once per bundle, not once per font or per keystroke.
+    private nonisolated enum BundleState {
+        /// The bundle failed the code-signature check: none of its fonts are ever parsed.
+        case untrusted
+        /// Trusted, but its font directories held nothing loadable.
+        case noFonts
+        /// Trusted and indexed: lowercased face name -> file that vends it, by PostScript name and
+        /// by family name (see `bundles` for why those are two maps).
+        case indexed(postScript: [String: URL], family: [String: URL])
+    }
+
+    /// Per host bundle, keyed by the bundle's file URL rather than its identifier, because two
+    /// copies of an app can share an identifier.
     ///
     /// PostScript and family names are kept in *separate* maps because they need different
     /// tie-breaking, and conflating them is a real bug rather than a nicety. AX reports whichever
@@ -81,18 +94,11 @@ actor HostFontRegistry {
     /// resolved "Aptos" to whichever file the directory enumerated first (in practice
     /// `Aptos-Light-Italic.ttf`) and would have drawn ghost text in light italic. PostScript names
     /// are unique and match exactly; family names resolve through `familyRepresentative(among:)`.
-    private var postScriptIndexByBundle: [URL: [String: URL]] = [:]
-    private var familyIndexByBundle: [URL: [String: URL]] = [:]
+    private var bundles: [URL: BundleState] = [:]
 
     /// Font files already handed to CoreText. Registering the same URL twice returns an error, and
     /// this also keeps repeated misses from re-doing work.
     private var registeredFiles: Set<URL> = []
-
-    /// Bundles whose font directories were indexed but contained nothing, so we never rescan them.
-    private var bundlesWithNoFonts: Set<URL> = []
-
-    /// Code-signing verdicts per bundle, so the signature is checked once per bundle, not per font.
-    private var bundleTrustVerdicts: [URL: Bool] = [:]
 
     /// Whether `bundleIdentifier` is a host whose bundled fonts may ever be loaded. A cheap,
     /// synchronous pre-check for callers on the render path; the signature check still follows.
@@ -108,19 +114,33 @@ actor HostFontRegistry {
     /// with its own leaf certificate (Apple only issues those after binding the identifier to the
     /// developer's account), and Developer ID builds, whose leaf carries Microsoft's Team ID.
     nonisolated static func hostCodeRequirement(for bundleIdentifier: String) -> String {
+        codeRequirement(bundleIdentifier: bundleIdentifier, teamIdentifier: microsoftTeamIdentifier)
+    }
+
+    /// The requirement shape for any host whose bundled fonts Cotabby loads: the exact identifier,
+    /// published either through the Mac App Store or under `teamIdentifier`. Shared with
+    /// `HostBundledFontRegistry`, whose hosts have other publishers, so both registries apply one
+    /// trust rule.
+    nonisolated static func codeRequirement(bundleIdentifier: String, teamIdentifier: String) -> String {
         "identifier \"\(bundleIdentifier)\" and anchor apple generic and "
             + "(certificate leaf[field.1.2.840.113635.100.6.1.9] "
-            + "or certificate leaf[subject.OU] = \"\(microsoftTeamIdentifier)\")"
+            + "or certificate leaf[subject.OU] = \"\(teamIdentifier)\")"
     }
 
     /// Checks that the bundle at `bundleURL` is signed and satisfies `hostCodeRequirement`.
+    nonisolated static func bundleSatisfiesHostRequirement(at bundleURL: URL, bundleIdentifier: String) -> Bool {
+        bundleSatisfies(requirementText: hostCodeRequirement(for: bundleIdentifier), at: bundleURL)
+    }
+
+    /// Checks that the bundle at `bundleURL` is signed and satisfies `requirementText`.
     ///
     /// Validates the signature and the requirement but skips re-hashing the executable and every
     /// resource: a full seal check of a multi-gigabyte Office bundle costs seconds of I/O, and the
     /// trust decision this protects is "who published this bundle", which the signature answers.
     /// Tampering with a signed app's contents in place is what macOS's App Management protection
     /// guards against, and an attacker able to do that could already alter the app itself.
-    nonisolated static func bundleSatisfiesHostRequirement(at bundleURL: URL, bundleIdentifier: String) -> Bool {
+    /// Blocking disk I/O: callers run it off the main actor.
+    nonisolated static func bundleSatisfies(requirementText: String, at bundleURL: URL) -> Bool {
         var staticCode: SecStaticCode?
         guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &staticCode) == errSecSuccess,
               let staticCode
@@ -130,7 +150,7 @@ actor HostFontRegistry {
 
         var requirement: SecRequirement?
         guard SecRequirementCreateWithString(
-            hostCodeRequirement(for: bundleIdentifier) as CFString,
+            requirementText as CFString,
             [],
             &requirement
         ) == errSecSuccess,
@@ -165,19 +185,11 @@ actor HostFontRegistry {
             return true
         }
 
-        let bundleKey = bundleURL.standardizedFileURL
         guard Self.isTrustedHost(bundleIdentifier: bundleIdentifier),
-              isTrustedBundle(bundleKey, bundleIdentifier: bundleIdentifier),
-              !bundlesWithNoFonts.contains(bundleKey)
+              case .indexed(let postScriptIndex, let familyIndex) = bundleState(
+                  for: bundleURL.standardizedFileURL, bundleIdentifier: bundleIdentifier
+              )
         else {
-            return false
-        }
-
-        indexBundleIfNeeded(bundleKey)
-        let postScriptIndex = postScriptIndexByBundle[bundleKey] ?? [:]
-        let familyIndex = familyIndexByBundle[bundleKey] ?? [:]
-        guard !postScriptIndex.isEmpty || !familyIndex.isEmpty else {
-            bundlesWithNoFonts.insert(bundleKey)
             return false
         }
 
@@ -222,14 +234,17 @@ actor HostFontRegistry {
         return resolved
     }
 
-    /// The signature verdict for one bundle, computed on first use and then cached.
-    private func isTrustedBundle(_ bundleURL: URL, bundleIdentifier: String) -> Bool {
-        if let verdict = bundleTrustVerdicts[bundleURL] {
-            return verdict
+    /// What is known about the bundle at `bundleURL`, found out on first use: its signature is
+    /// checked, and only a bundle that passes has its font directories indexed.
+    private func bundleState(for bundleURL: URL, bundleIdentifier: String) -> BundleState {
+        if let known = bundles[bundleURL] {
+            return known
         }
-        let verdict = Self.bundleSatisfiesHostRequirement(at: bundleURL, bundleIdentifier: bundleIdentifier)
-        bundleTrustVerdicts[bundleURL] = verdict
-        if !verdict {
+        let state: BundleState
+        if Self.bundleSatisfiesHostRequirement(at: bundleURL, bundleIdentifier: bundleIdentifier) {
+            state = indexedFonts(in: bundleURL)
+        } else {
+            state = .untrusted
             CotabbyLogger.focus.info(
                 "Host bundle failed the font trust check; keeping the system font",
                 metadata: [
@@ -238,17 +253,16 @@ actor HostFontRegistry {
                 ]
             )
         }
-        return verdict
+        bundles[bundleURL] = state
+        return state
     }
 
-    /// Builds (once per host bundle) the PostScript and family lookup maps for its font files.
+    /// Builds the PostScript and family lookup maps for a host bundle's font files.
     ///
     /// Reading descriptors is metadata-only — it does not load glyph data — which is what keeps a
     /// Word-sized collection (281 files, over 300 face names) at roughly 180 ms. That cost is paid
     /// once per host bundle, on this actor, off the main thread.
-    private func indexBundleIfNeeded(_ bundleURL: URL) {
-        guard postScriptIndexByBundle[bundleURL] == nil else { return }
-
+    private func indexedFonts(in bundleURL: URL) -> BundleState {
         var postScript: [String: URL] = [:]
         // Local scratch state for building one bundle's family map — nothing the actor keeps.
         var family: [String: (face: FontFace, url: URL)] = [:]
@@ -273,8 +287,8 @@ actor HostFontRegistry {
             }
         }
 
-        postScriptIndexByBundle[bundleURL] = postScript
-        familyIndexByBundle[bundleURL] = family.mapValues(\.url)
+        guard !postScript.isEmpty || !family.isEmpty else { return .noFonts }
+        return .indexed(postScript: postScript, family: family.mapValues(\.url))
     }
 
     /// One face inside a font file, reduced to what face selection needs. `nonisolated` because it is

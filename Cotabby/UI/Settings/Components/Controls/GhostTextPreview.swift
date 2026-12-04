@@ -8,7 +8,7 @@ import SwiftUI
 ///
 /// Fidelity: the typed prefix renders in the primary label color (like text the user already typed)
 /// and the trailing run renders in the resolved ghost color at the chosen opacity (like a live
-/// suggestion), matching how `GhostSuggestionView` splits already-typed text from the ghost. The two
+/// suggestion), matching how the inline ghost continues the text the user already typed. The two
 /// runs are concatenated into one `Text` so the sample wraps as a single paragraph when a large size
 /// multiplier makes it outgrow the row, instead of clipping the ghost half.
 ///
@@ -24,10 +24,14 @@ struct GhostTextPreview: View {
     let opacity: Double
     /// Final preview point size (the representative base already scaled by the user's multiplier).
     let fontSize: CGFloat
+    /// The user's suggestion style, applied to the ghost half only: the typed half shows the host's
+    /// own text, which the setting never changes.
+    var isBold: Bool = false
+    var isItalic: Bool = false
 
-    /// Representative base size the multiplier scales in the preview. Sits near the lower end of
-    /// the overlay's real `[14, 24]` caret-derived band, matching typical small-to-medium text
-    /// fields where most users encounter ghost text in practice.
+    /// Representative base size the multiplier scales in the preview: typical small-to-medium
+    /// text-field text, where most users encounter ghost text in practice, and inside the default
+    /// floor and ceiling so the preview is not clamped out of the box.
     static let baseFontSize: CGFloat = 16
 
     /// The whole sentence reads naturally with the ghost half completing the typed half, and labels
@@ -37,7 +41,10 @@ struct GhostTextPreview: View {
 
     var body: some View {
         let sample = Text(typedText).foregroundStyle(.primary)
-            + Text(ghostText).foregroundStyle(ghostColor.opacity(opacity))
+            + Text(ghostText)
+                .fontWeight(isBold ? .bold : .regular)
+                .italic(isItalic)
+                .foregroundStyle(ghostColor.opacity(opacity))
 
         return sample
             .font(.system(size: fontSize))

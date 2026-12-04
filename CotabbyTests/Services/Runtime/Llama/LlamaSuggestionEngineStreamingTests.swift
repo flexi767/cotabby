@@ -3,16 +3,16 @@ import XCTest
 @testable import Cotabby
 
 /// Tests for the llama engine's streaming contract: cumulative raw partials from the runtime are
-/// normalized and forwarded to `onPartial` on the main actor, and the final result still goes
-/// through the existing single-shot path (tracker recording, normalization, latency).
+/// normalized and forwarded to `onPartial` on the main actor, while the returned result stays the
+/// authoritative final completion.
 @MainActor
 final class LlamaSuggestionEngineStreamingTests: XCTestCase {
 
     func test_streamingGeneration_forwardsNormalizedCumulativePartials() async throws {
-        let runtime = StreamingFakeRuntime()
+        let runtime = FakeLlamaRuntime()
         // The empty first partial normalizes to nothing and must be withheld, not forwarded.
         runtime.partialRawTexts = ["", " wor", " world ag"]
-        runtime.finalText = " world again"
+        runtime.generateResult = .success(.text(" world again"))
         let engine = LlamaSuggestionEngine(runtimeManager: runtime)
 
         var partials: [SuggestionResult] = []
@@ -29,14 +29,14 @@ final class LlamaSuggestionEngineStreamingTests: XCTestCase {
     }
 
     func test_plainGeneration_neverInvokesPartialHook() async throws {
-        let runtime = StreamingFakeRuntime()
+        let runtime = FakeLlamaRuntime()
         runtime.partialRawTexts = [" wor"]
-        runtime.finalText = " world"
+        runtime.generateResult = .success(.text(" world"))
         let engine = LlamaSuggestionEngine(runtimeManager: runtime)
 
         _ = try await engine.generateSuggestion(for: makeRequest(prompt: "Hello"))
 
-        XCTAssertEqual(runtime.streamingCallCount, 0, "The single-shot entry point must use the non-streaming runtime path.")
+        XCTAssertEqual(runtime.partialHookCallCount, 0, "The single-shot entry point must not ask the runtime for partials.")
     }
 
     // MARK: - Helpers
@@ -52,36 +52,4 @@ final class LlamaSuggestionEngineStreamingTests: XCTestCase {
     private func makeRequest(prompt: String) -> SuggestionRequest {
         CotabbyTestFixtures.suggestionRequest(prefixText: prompt, prompt: prompt)
     }
-}
-
-/// Runtime fake that emits staged cumulative raw partials through the streaming entry point and
-/// counts which entry point was used.
-@MainActor
-private final class StreamingFakeRuntime: LlamaRuntimeGenerating {
-    var partialRawTexts: [String] = []
-    var finalText = ""
-    private(set) var streamingCallCount = 0
-
-    func generate(
-        prompt: String,
-        cachedPrefixBytes: Int?,
-        options: LlamaGenerationOptions
-    ) async throws -> LlamaGenerationOutput {
-        .text(finalText)
-    }
-
-    func generate(
-        prompt: String,
-        cachedPrefixBytes: Int?,
-        options: LlamaGenerationOptions,
-        onPartialRawText: (@Sendable (String) -> Void)?
-    ) async throws -> LlamaGenerationOutput {
-        streamingCallCount += 1
-        for partial in partialRawTexts {
-            onPartialRawText?(partial)
-        }
-        return .text(finalText)
-    }
-
-    func resetPromptCache() {}
 }

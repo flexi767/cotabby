@@ -25,9 +25,11 @@ extension SuggestionCoordinator {
     func stop() {
         CotabbyLogger.suggestion.info("Suggestion coordinator stopping")
         suggestionPresentationTiming.clear()
+        // A deferred screen-context retirement would otherwise wake after stop and schedule work.
+        settleDeferredScreenContextChange()
         cancelPredictionWork()
         resetCachedGenerationContext()
-        visualContextCoordinator.cancel(resetState: true)
+        visualContextCoordinator.cancel()
         // Learn from whatever the writer left in the focused field before the observation stream
         // goes away; after teardown no further snapshot can close it out.
         recordPhraseMemoryCommit(typedTextCommitDetector.flush())
@@ -49,13 +51,14 @@ extension SuggestionCoordinator {
     func prepareForRuntimeModelSwitch() {
         CotabbyLogger.suggestion.info("Preparing for runtime model switch, clearing active state")
         suggestionPresentationTiming.clear()
+        // The visual-context reset below makes a deferred screen-context change moot; left pending,
+        // it would wake after the switch and retire whatever the new model shows.
+        settleDeferredScreenContextChange()
         cancelPredictionWork()
         resetCachedGenerationContext()
         interactionState.resetAll()
-        visualContextCoordinator.cancel(resetState: true)
-        clearSuggestion(clearDiagnostics: true)
-        hideOverlay(reason: "Overlay hidden because the runtime model is switching.")
-        state = .idle
+        visualContextCoordinator.cancel()
+        retireSuggestion(reason: "Overlay hidden because the runtime model is switching.", clearDiagnostics: true)
     }
 
     // MARK: - Settings
@@ -69,44 +72,20 @@ extension SuggestionCoordinator {
 
         CotabbyLogger.suggestion.info("Settings changed, resetting suggestion state")
         settingsSnapshot = snapshot
+        // Same as a model switch: the reset below restarts visual context and schedules its own
+        // prediction, which a deferred screen-context change would otherwise retire on waking.
+        settleDeferredScreenContextChange()
         cancelPredictionWork()
         resetCachedGenerationContext()
-        clearSuggestion(clearDiagnostics: true)
-        hideOverlay(reason: "Overlay hidden because autocomplete settings changed.")
-        state = .idle
+        retireSuggestion(reason: "Overlay hidden because autocomplete settings changed.", clearDiagnostics: true)
 
         // Cancel any obsolete context, then restart only when the subsystem is not disabled.
-        visualContextCoordinator.cancel(resetState: true)
-        if let focusedSnapshot = focusModel.snapshot.context,
-           SuggestionAvailabilityEvaluator.shouldCaptureVisualContext(
-               globallyEnabled: settingsSnapshot.isGloballyEnabled,
-               temporarilyPaused: settingsSnapshot.isTemporarilyPaused,
-               isLowPowerModeActive: lowPowerModeProvider.isLowPowerModeEnabled,
-               isLowPowerModeAutoDisableEnabled: settingsSnapshot.isLowPowerModeAutoDisableEnabled,
-               disabledAppBundleIdentifiers: settingsSnapshot.disabledAppBundleIdentifiers,
-               disabledDomains: PerDomainDisableSettings.disabledDomains(),
-               suggestInIntegratedTerminals: settingsSnapshot.suggestInIntegratedTerminals,
-               inputMonitoringGranted: permissionManager.inputMonitoringGranted,
-               screenRecordingGranted: permissionManager.screenRecordingGranted,
-               focusSnapshot: focusModel.snapshot,
-               isFastModeEnabled: settingsSnapshot.isFastModeEnabled
-           ) {
-            visualContextCoordinator.startSessionIfNeeded(
-                for: focusedSnapshot, configuration: .forEngine(settingsSnapshot.selectedEngine)
-            )
+        visualContextCoordinator.cancel()
+        if let focusedSnapshot = focusModel.snapshot.context {
+            startVisualContextIfAllowed(for: focusedSnapshot, focusSnapshot: focusModel.snapshot)
         }
 
-        if SuggestionAvailabilityEvaluator.shouldSchedulePrediction(
-            globallyEnabled: settingsSnapshot.isGloballyEnabled,
-            temporarilyPaused: settingsSnapshot.isTemporarilyPaused,
-            isLowPowerModeActive: lowPowerModeProvider.isLowPowerModeEnabled,
-            isLowPowerModeAutoDisableEnabled: settingsSnapshot.isLowPowerModeAutoDisableEnabled,
-            disabledAppBundleIdentifiers: settingsSnapshot.disabledAppBundleIdentifiers,
-            disabledDomains: PerDomainDisableSettings.disabledDomains(),
-            suggestInIntegratedTerminals: settingsSnapshot.suggestInIntegratedTerminals,
-            inputMonitoringGranted: permissionManager.inputMonitoringGranted,
-            focusSnapshot: focusModel.snapshot
-        ) {
+        if currentDisabledReason(focusSnapshot: focusModel.snapshot) == nil {
             schedulePrediction()
         }
     }
@@ -119,19 +98,7 @@ extension SuggestionCoordinator {
         focusModel.refreshNow()
         let snapshot = focusModel.snapshot
         guard let context = snapshot.context, !context.isSecure,
-              SuggestionAvailabilityEvaluator.shouldCaptureVisualContext(
-                globallyEnabled: settingsSnapshot.isGloballyEnabled,
-                temporarilyPaused: settingsSnapshot.isTemporarilyPaused,
-                isLowPowerModeActive: lowPowerModeProvider.isLowPowerModeEnabled,
-                isLowPowerModeAutoDisableEnabled: settingsSnapshot.isLowPowerModeAutoDisableEnabled,
-                disabledAppBundleIdentifiers: settingsSnapshot.disabledAppBundleIdentifiers,
-                disabledDomains: PerDomainDisableSettings.disabledDomains(),
-                suggestInIntegratedTerminals: settingsSnapshot.suggestInIntegratedTerminals,
-                inputMonitoringGranted: permissionManager.inputMonitoringGranted,
-                screenRecordingGranted: permissionManager.screenRecordingGranted,
-                focusSnapshot: snapshot,
-                isFastModeEnabled: settingsSnapshot.isFastModeEnabled
-              ) else { return nil }
+              shouldCaptureVisualContext(for: snapshot) else { return nil }
         return context
     }
 }

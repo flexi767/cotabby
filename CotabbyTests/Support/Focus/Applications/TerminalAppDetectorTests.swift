@@ -9,9 +9,10 @@ final class TerminalAppDetectorTests: XCTestCase {
 
     func test_isTerminal_recognizesEveryKnownEmulator() {
         let terminals = [
-            "com.apple.Terminal", "com.googlecode.iterm2", "net.kovidgoyal.kitty", "io.alacritty",
-            "co.zeit.hyper", "com.mitchellh.ghostty", "dev.warp.Warp-Stable", "com.github.wez.wezterm",
-            "io.rio.terminal"
+            "com.apple.Terminal", "com.googlecode.iterm2", "net.kovidgoyal.kitty",
+            "net.kovidgoyal.kitty-quick-access", "org.alacritty", "io.alacritty",
+            "co.zeit.hyper", "dev.warp.Warp-Stable", "com.github.wez.wezterm",
+            "com.raphaelamorim.rio"
         ]
         for bundleIdentifier in terminals {
             XCTAssertTrue(TerminalAppDetector.isTerminal(bundleIdentifier: bundleIdentifier), bundleIdentifier)
@@ -74,7 +75,7 @@ final class TerminalAppDetectorTests: XCTestCase {
     func test_evaluator_blocksTerminalApp() {
         let reason = SuggestionAvailabilityEvaluator.disabledReason(
             globallyEnabled: true,
-            inputMonitoringGranted: true,
+            accessibilityGranted: true,
             focusSnapshot: supportedSnapshot(applicationName: "Terminal", bundleIdentifier: "com.apple.Terminal")
         )
 
@@ -84,31 +85,43 @@ final class TerminalAppDetectorTests: XCTestCase {
     func test_evaluator_doesNotBlockNonTerminalApp() {
         let reason = SuggestionAvailabilityEvaluator.disabledReason(
             globallyEnabled: true,
-            inputMonitoringGranted: true,
+            accessibilityGranted: true,
             focusSnapshot: supportedSnapshot(applicationName: "Safari", bundleIdentifier: "com.apple.Safari")
         )
 
         XCTAssertNil(reason)
     }
 
-    func test_shouldSchedulePrediction_falseForTerminal() {
-        XCTAssertFalse(
-            SuggestionAvailabilityEvaluator.shouldSchedulePrediction(
+    func test_evaluator_blocksThirdPartyTerminalApp() {
+        XCTAssertEqual(
+            SuggestionAvailabilityEvaluator.disabledReason(
                 globallyEnabled: true,
-                inputMonitoringGranted: true,
+                accessibilityGranted: true,
                 focusSnapshot: supportedSnapshot(applicationName: "iTerm2", bundleIdentifier: "com.googlecode.iterm2")
-            )
+            ),
+            "Cotabby is not available in terminal apps."
         )
     }
 
     func test_globalDisabled_winsOverTerminalCheck() {
         let reason = SuggestionAvailabilityEvaluator.disabledReason(
             globallyEnabled: false,
-            inputMonitoringGranted: true,
+            accessibilityGranted: true,
             focusSnapshot: supportedSnapshot(applicationName: "Terminal", bundleIdentifier: "com.apple.Terminal")
         )
 
         XCTAssertEqual(reason, "Cotabby is turned off.",
                        "Global-off should take precedence over the terminal check")
     }
+
+    func test_herdrMAndGhosttyAreTerminalScreenFieldsNotBlockedTerminals() {
+        // Both keep suggestions; only the caret's line is compared there.
+        for bundleIdentifier in ["dev.bybee.herdrm", "com.mitchellh.ghostty"] {
+            XCTAssertTrue(TerminalAppDetector.isTerminalScreenField(bundleIdentifier: bundleIdentifier), bundleIdentifier)
+            XCTAssertFalse(TerminalAppDetector.isTerminal(bundleIdentifier: bundleIdentifier), bundleIdentifier)
+        }
+        XCTAssertFalse(TerminalAppDetector.isTerminalScreenField(bundleIdentifier: "com.apple.TextEdit"))
+        XCTAssertFalse(TerminalAppDetector.isTerminalScreenField(bundleIdentifier: nil))
+    }
+
 }

@@ -130,7 +130,6 @@ enum SuggestionRequestFactory {
         // prompt string is only consumed by the llama engine and the endpoint.
         let prompt = BaseCompletionPromptRenderer.prompt(
             prefixText: prefixText,
-            applicationName: context.applicationName,
             userName: userName,
             // The endpoint backend shares this renderer, but adding document-tail content to a
             // network request needs its own disclosure and consent. Keep this new context local;
@@ -240,13 +239,16 @@ enum SuggestionRequestFactory {
         settings: SuggestionSettingsSnapshot,
         prefixText: String
     ) -> String? {
+        // Secrets are redacted on the raw text, before sanitizing splits them on `-`, `_` and `/`.
+        // Every engine's clipboard section comes from here, so this is the one place to do it.
         guard settings.isClipboardContextEnabled,
-              let rawContext
+              let rawContext,
+              let scrubbedContext = ClipboardPrivacyPolicy.promptSafeText(rawContext)
         else {
             return nil
         }
 
-        let sanitizedContext = PromptContextSanitizer.sanitize(rawContext)
+        let sanitizedContext = PromptContextSanitizer.sanitize(scrubbedContext)
         guard !sanitizedContext.isEmpty,
               PromptContextSanitizer.containsAlphanumericSignal(sanitizedContext)
         else {
@@ -324,7 +326,7 @@ enum SuggestionRequestFactory {
     /// The prompt's token budget for one request. The configured budget holds back
     /// `llamaPromptOutputCeilingTokens` of the context window for output, but a request can ask for
     /// more: a 50-word range reaches 100 tokens in a 2-tokens-per-word language, and multi-line
-    /// doubles budgets up to 120 (the default 12-20 range becomes 52). `LlamaRuntimeCore` reserves
+    /// doubles budgets up to 120 (the 12-20 range becomes 52). `LlamaRuntimeCore` reserves
     /// the whole decode before admitting the prompt, so an overflowing prompt loses its oldest raw
     /// tokens there: the preface is cut mid-section and the request forfeits KV prefix reuse.
     /// Taking the excess out of the budget here lets the renderer trim by section priority instead.

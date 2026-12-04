@@ -112,8 +112,9 @@ final class SuggestionSettingsModel: ObservableObject {
     @Published private(set) var customRules: [String]
     @Published private(set) var responseLanguages: [String]
     /// Free-form user-authored context (glossary, jargon, style notes) injected into every
-    /// completion request. Empty string when unset. Trimmed and length-capped on write so an
-    /// accidental paste of a huge document can't blow out the model's context window.
+    /// completion request. Empty string when unset. Length-capped on write so an accidental paste
+    /// of a huge document can't blow out the model's context window; whitespace is kept as typed
+    /// (see `SuggestionSettingsStore.normalizedExtendedContext`).
     @Published private(set) var extendedContext: String
     @Published private(set) var debounceMilliseconds: Int
     @Published private(set) var focusPollIntervalMilliseconds: Int
@@ -146,24 +147,29 @@ final class SuggestionSettingsModel: ObservableObject {
     /// `fadeInSuggestions`, so dragging the speed slider takes effect on the next suggestion. Lower is
     /// a faster fade. Like `fadeInSuggestions`, it never reaches generation, only the overlay renderer.
     @Published private(set) var fadeInDurationSeconds: Double
-    @Published private(set) var acceptanceKeyCode: CGKeyCode
-    @Published private(set) var acceptanceKeyModifiers: ShortcutModifierMask
-    @Published private(set) var acceptanceKeyLabel: String
-    @Published private(set) var fullAcceptanceKeyCode: CGKeyCode
-    @Published private(set) var fullAcceptanceKeyModifiers: ShortcutModifierMask
-    @Published private(set) var fullAcceptanceKeyLabel: String
+    /// Whether suggestions are drawn bold and/or italic. Like the fade settings these are read live
+    /// by `OverlayController` when it draws, and never reach generation or the snapshot.
+    @Published private(set) var isGhostTextBold: Bool
+    @Published private(set) var isGhostTextItalic: Bool
+    /// When on, the ghost is drawn at exactly the size measured for the host's own text: the size
+    /// multiplier and the floor/ceiling are not applied. Read live by `OverlayController`, so it
+    /// takes effect on the next suggestion; like the size settings it never reaches generation.
+    @Published private(set) var matchesHostTextSize: Bool
+    /// Each shortcut is published as one binding, so observers never see a key code paired with
+    /// the previous binding's modifiers or label.
+    @Published private(set) var acceptanceBinding: SuggestionShortcutBindingSettings
+    /// The Accept Entire Suggestion slot: unbound, a one-press key, or a double press of the Accept
+    /// Word key. Edited only through `AcceptanceShortcuts` transitions, which keep it consistent
+    /// with `acceptanceBinding`.
+    @Published private(set) var fullAcceptanceShortcut: FullAcceptanceShortcut
     /// User-configurable hotkey that flips `isGloballyEnabled`. Defaults to unbound so the user has
     /// to opt in; without a binding the listener tap for this hotkey is never installed.
-    @Published private(set) var globalToggleKeyCode: CGKeyCode
-    @Published private(set) var globalToggleKeyModifiers: ShortcutModifierMask
-    @Published private(set) var globalToggleKeyLabel: String
+    @Published private(set) var globalToggleBinding: SuggestionShortcutBindingSettings
     /// Per-app accept/full-accept overrides. Published so the input monitor's event-time provider
     /// closures (via `ShortcutResolver`) and the Apps settings pane both observe the live list.
     @Published private(set) var perAppShortcutOverrides: [PerAppShortcutOverride]
-    /// Whether Accept Entire Suggestion is bound to a quick double press of the Accept Word key.
-    /// The Accept Entire Suggestion slot holds one shortcut, so while this is true the one-press
-    /// full-accept key is unbound; the setters below keep the two mutually exclusive.
-    @Published private(set) var doubleTapAcceptsEntireSuggestion: Bool
+    /// Whether Tab moves to the next field instead of accepting in single-line fields.
+    @Published private(set) var tabLeavesSingleLineFields: Bool
     @Published private(set) var acceptanceGranularity: AcceptanceGranularity
     @Published private(set) var isPowerBasedModelSwitchingEnabled: Bool
     /// Retry with the Open Source model when Apple Intelligence rejects the text's language.
@@ -187,32 +193,6 @@ final class SuggestionSettingsModel: ObservableObject {
     /// (a few defaults — word-count preset, profile name, debounce/poll cadence — come from here).
     private let configuration: SuggestionConfiguration
     private var pauseExpirationTimer: Timer?
-
-    // Public default constants re-exported from `SuggestionSettingsStore` (the single source of
-    // truth) so the Settings UI can keep referencing them as `SuggestionSettingsModel.X`.
-    static let defaultAcceptanceKeyCode = SuggestionSettingsStore.defaultAcceptanceKeyCode
-    static let defaultAcceptanceKeyLabel = SuggestionSettingsStore.defaultAcceptanceKeyLabel
-    static let disabledKeyCode = SuggestionSettingsStore.disabledKeyCode
-    static let disabledKeyLabel = SuggestionSettingsStore.disabledKeyLabel
-    static let defaultFullAcceptanceKeyCode = SuggestionSettingsStore.defaultFullAcceptanceKeyCode
-    static let defaultFullAcceptanceKeyLabel = SuggestionSettingsStore.defaultFullAcceptanceKeyLabel
-    static let minimumGhostTextOpacity = SuggestionSettingsStore.minimumGhostTextOpacity
-    static let maximumGhostTextOpacity = SuggestionSettingsStore.maximumGhostTextOpacity
-    static let ghostTextOpacityStep = SuggestionSettingsStore.ghostTextOpacityStep
-    static let minimumGhostTextSizeMultiplier = SuggestionSettingsStore.minimumGhostTextSizeMultiplier
-    static let maximumGhostTextSizeMultiplier = SuggestionSettingsStore.maximumGhostTextSizeMultiplier
-    static let ghostTextSizeMultiplierStep = SuggestionSettingsStore.ghostTextSizeMultiplierStep
-    static let defaultGhostFontSizeFloor = SuggestionSettingsStore.defaultGhostFontSizeFloor
-    static let minimumGhostFontSizeFloor = SuggestionSettingsStore.minimumGhostFontSizeFloor
-    static let maximumGhostFontSizeFloor = SuggestionSettingsStore.maximumGhostFontSizeFloor
-    static let defaultGhostFontSizeCeiling = SuggestionSettingsStore.defaultGhostFontSizeCeiling
-    static let minimumGhostFontSizeCeiling = SuggestionSettingsStore.minimumGhostFontSizeCeiling
-    static let maximumGhostFontSizeCeiling = SuggestionSettingsStore.maximumGhostFontSizeCeiling
-    static let ghostFontSizeStep = SuggestionSettingsStore.ghostFontSizeStep
-    static let minimumFadeInDuration = SuggestionSettingsStore.minimumFadeInDuration
-    static let maximumFadeInDuration = SuggestionSettingsStore.maximumFadeInDuration
-    static let fadeInDurationStep = SuggestionSettingsStore.fadeInDurationStep
-    static let maximumExtendedContextCharacters = SuggestionSettingsStore.maximumExtendedContextCharacters
 
     convenience init(
         configuration: SuggestionConfiguration,
@@ -288,17 +268,14 @@ final class SuggestionSettingsModel: ObservableObject {
         predictAheadWhileTyping = data.predictAheadWhileTyping
         fadeInSuggestions = data.fadeInSuggestions
         fadeInDurationSeconds = data.fadeInDurationSeconds
-        acceptanceKeyCode = data.acceptanceKeyCode
-        acceptanceKeyModifiers = data.acceptanceKeyModifiers
-        acceptanceKeyLabel = data.acceptanceKeyLabel
-        fullAcceptanceKeyCode = data.fullAcceptanceKeyCode
-        fullAcceptanceKeyModifiers = data.fullAcceptanceKeyModifiers
-        fullAcceptanceKeyLabel = data.fullAcceptanceKeyLabel
-        globalToggleKeyCode = data.globalToggleKeyCode
-        globalToggleKeyModifiers = data.globalToggleKeyModifiers
-        globalToggleKeyLabel = data.globalToggleKeyLabel
+        isGhostTextBold = data.isGhostTextBold
+        isGhostTextItalic = data.isGhostTextItalic
+        matchesHostTextSize = data.matchesHostTextSize
+        acceptanceBinding = data.shortcuts.acceptance
+        fullAcceptanceShortcut = data.shortcuts.fullAcceptance
+        globalToggleBinding = data.shortcuts.globalToggle
         perAppShortcutOverrides = data.perAppShortcutOverrides
-        doubleTapAcceptsEntireSuggestion = data.doubleTapAcceptsEntireSuggestion
+        tabLeavesSingleLineFields = data.tabLeavesSingleLineFields
         acceptanceGranularity = data.acceptanceGranularity
         isPowerBasedModelSwitchingEnabled = data.isPowerBasedModelSwitchingEnabled
         isAppleLanguageFallbackEnabled = data.isAppleLanguageFallbackEnabled
@@ -318,8 +295,9 @@ final class SuggestionSettingsModel: ObservableObject {
     /// the `@Published` properties so SwiftUI, the snapshot publisher, and every live reader (overlay,
     /// input monitor, coordinator) pick up the defaults immediately, with no relaunch. The assignment
     /// list mirrors `init` on purpose — `test_resetToDefaults_restoresEveryFieldToItsDefault` fails if
-    /// the two ever drift. Scope matches the store: unrelated app state (onboarding, the lifetime
-    /// accepted-word count, emoji history, the login-item flag) is intentionally left untouched.
+    /// the two ever drift. Scope matches the store's `allPreferenceDefaultsKeys`: unrelated app state
+    /// (onboarding, the lifetime accepted-word count, emoji history, the login-item flag) is left
+    /// untouched, and so is menu bar icon visibility, whose key is not in that list.
     func resetToDefaults() {
         let data = store.resetToDefaults(configuration: configuration)
 
@@ -375,17 +353,14 @@ final class SuggestionSettingsModel: ObservableObject {
         predictAheadWhileTyping = data.predictAheadWhileTyping
         fadeInSuggestions = data.fadeInSuggestions
         fadeInDurationSeconds = data.fadeInDurationSeconds
-        acceptanceKeyCode = data.acceptanceKeyCode
-        acceptanceKeyModifiers = data.acceptanceKeyModifiers
-        acceptanceKeyLabel = data.acceptanceKeyLabel
-        fullAcceptanceKeyCode = data.fullAcceptanceKeyCode
-        fullAcceptanceKeyModifiers = data.fullAcceptanceKeyModifiers
-        fullAcceptanceKeyLabel = data.fullAcceptanceKeyLabel
-        globalToggleKeyCode = data.globalToggleKeyCode
-        globalToggleKeyModifiers = data.globalToggleKeyModifiers
-        globalToggleKeyLabel = data.globalToggleKeyLabel
+        isGhostTextBold = data.isGhostTextBold
+        isGhostTextItalic = data.isGhostTextItalic
+        matchesHostTextSize = data.matchesHostTextSize
+        acceptanceBinding = data.shortcuts.acceptance
+        fullAcceptanceShortcut = data.shortcuts.fullAcceptance
+        globalToggleBinding = data.shortcuts.globalToggle
         perAppShortcutOverrides = data.perAppShortcutOverrides
-        doubleTapAcceptsEntireSuggestion = data.doubleTapAcceptsEntireSuggestion
+        tabLeavesSingleLineFields = data.tabLeavesSingleLineFields
         acceptanceGranularity = data.acceptanceGranularity
         isPowerBasedModelSwitchingEnabled = data.isPowerBasedModelSwitchingEnabled
         isAppleLanguageFallbackEnabled = data.isAppleLanguageFallbackEnabled
@@ -480,6 +455,9 @@ final class SuggestionSettingsModel: ObservableObject {
                 mirrorPreference: mirrorPreference,
                 fadeInSuggestions: fadeInSuggestions,
                 fadeInDurationSeconds: fadeInDurationSeconds,
+                isGhostTextBold: isGhostTextBold,
+                isGhostTextItalic: isGhostTextItalic,
+                matchesHostTextSize: matchesHostTextSize,
                 showDevelopmentDebugOverlays: showDevelopmentDebugOverlays
             ),
             inlineFeatures: SuggestionInlineFeatureSettings(
@@ -489,23 +467,11 @@ final class SuggestionSettingsModel: ObservableObject {
                 preferredEmojiGender: preferredEmojiGender
             ),
             shortcuts: SuggestionShortcutSettings(
-                acceptance: SuggestionShortcutBindingSettings(
-                    keyCode: acceptanceKeyCode,
-                    modifiers: acceptanceKeyModifiers,
-                    label: acceptanceKeyLabel
-                ),
-                fullAcceptance: SuggestionShortcutBindingSettings(
-                    keyCode: fullAcceptanceKeyCode,
-                    modifiers: fullAcceptanceKeyModifiers,
-                    label: fullAcceptanceKeyLabel
-                ),
-                globalToggle: SuggestionShortcutBindingSettings(
-                    keyCode: globalToggleKeyCode,
-                    modifiers: globalToggleKeyModifiers,
-                    label: globalToggleKeyLabel
-                ),
+                acceptance: acceptanceBinding,
+                fullAcceptance: fullAcceptanceShortcut,
+                globalToggle: globalToggleBinding,
                 perAppOverrides: perAppShortcutOverrides,
-                doubleTapAcceptsEntireSuggestion: doubleTapAcceptsEntireSuggestion
+                tabLeavesSingleLineFields: tabLeavesSingleLineFields
             )
         )
     }
@@ -548,7 +514,8 @@ final class SuggestionSettingsModel: ObservableObject {
             offerTypoCorrections: settings.correction.offerTypoCorrections,
             enabledSpellingDictionaryCodes: settings.correction.enabledSpellingDictionaryCodes,
             automaticallyFixTypos: settings.correction.automaticallyFixTypos,
-            doubleTapAcceptsEntireSuggestion: settings.shortcuts.doubleTapAcceptsEntireSuggestion,
+            doubleTapAcceptsEntireSuggestion: settings.shortcuts.fullAcceptance.isDoubleTap,
+            tabLeavesSingleLineFields: settings.shortcuts.tabLeavesSingleLineFields,
             fullAcceptanceOverrideBundleIdentifiers: PerAppShortcutOverride.bundleIdentifiersOverridingFullAcceptance(
                 in: settings.shortcuts.perAppOverrides
             )
@@ -589,6 +556,20 @@ final class SuggestionSettingsModel: ObservableObject {
                 modelName: openAICompatibleModelName,
                 apiMode: openAICompatibleAPIMode
             )
+        }
+    }
+
+    /// Why the endpoint cannot be used as configured, or nil when it can. The sidebar's attention
+    /// dot and the Engine & Model pane's callout both read this, so a dot always has a callout
+    /// explaining it. An empty model name passes URL validation but still cannot serve a request.
+    var openAICompatibleConfigurationError: String? {
+        do {
+            let configuration = try openAICompatibleConfiguration
+            return configuration.modelName.isEmpty
+                ? OpenAICompatibleEndpointError.emptyModelName.localizedDescription
+                : nil
+        } catch {
+            return error.localizedDescription
         }
     }
 
@@ -654,116 +635,95 @@ final class SuggestionSettingsModel: ObservableObject {
         store.savePowerBasedModelSwitchingEnabled(enabled)
     }
 
-    func setBatteryEngine(_ engine: SuggestionEngineKind) {
-        guard batteryEngine != engine else {
-            return
-        }
+    // MARK: - Power profiles
 
-        batteryEngine = engine
-        store.saveBatteryEngine(engine)
-    }
-
-    func setBatteryModelFilename(_ filename: String) {
-        guard batteryModelFilename != filename else {
-            return
-        }
-
-        batteryModelFilename = filename
-        store.saveBatteryModelFilename(filename)
-    }
-
-    func setBatteryEndpointModelName(_ modelName: String) {
-        guard batteryEndpointModelName != modelName else { return }
-        batteryEndpointModelName = modelName
-        store.saveBatteryEndpointModelName(modelName)
-    }
-
-    func setPluggedInEngine(_ engine: SuggestionEngineKind) {
-        guard pluggedInEngine != engine else {
-            return
-        }
-
-        pluggedInEngine = engine
-        store.savePluggedInEngine(engine)
-    }
-
-    func setPluggedInModelFilename(_ filename: String) {
-        guard pluggedInModelFilename != filename else {
-            return
-        }
-
-        pluggedInModelFilename = filename
-        store.savePluggedInModelFilename(filename)
-    }
-
-    func setPluggedInEndpointModelName(_ modelName: String) {
-        guard pluggedInEndpointModelName != modelName else { return }
-        pluggedInEndpointModelName = modelName
-        store.savePluggedInEndpointModelName(modelName)
-    }
-
-    /// The profile applied while on battery, assembled from the stored engine + model filename.
-    var batteryProfile: PowerProfile {
-        switch batteryEngine {
-        case .appleIntelligence: return .appleIntelligence
-        case .llamaOpenSource: return .llama(filename: batteryModelFilename)
-        case .openAICompatible: return .openAICompatible(modelName: batteryEndpointModelName)
+    /// The profile applied on one power source, assembled from its three stored fields.
+    func powerProfile(for source: PowerSource) -> PowerProfile {
+        switch source {
+        case .battery:
+            return PowerProfile(
+                engine: batteryEngine,
+                modelFilename: batteryModelFilename,
+                endpointModelName: batteryEndpointModelName
+            )
+        case .pluggedIn:
+            return PowerProfile(
+                engine: pluggedInEngine,
+                modelFilename: pluggedInModelFilename,
+                endpointModelName: pluggedInEndpointModelName
+            )
         }
     }
 
-    /// The profile applied while plugged in, assembled from the stored engine + model filename.
-    var pluggedInProfile: PowerProfile {
-        switch pluggedInEngine {
-        case .appleIntelligence: return .appleIntelligence
-        case .llamaOpenSource: return .llama(filename: pluggedInModelFilename)
-        case .openAICompatible: return .openAICompatible(modelName: pluggedInEndpointModelName)
-        }
-    }
-
-    func setBatteryProfile(_ profile: PowerProfile) {
-        setBatteryEngine(profile.engine)
+    /// Stores the engine first and then the model that engine uses. The other engine's model is
+    /// left as it was, so it is still there if the source switches back.
+    func setPowerProfile(_ profile: PowerProfile, for source: PowerSource) {
+        setPowerProfileEngine(profile.engine, for: source)
         if case .llama(let filename) = profile {
-            setBatteryModelFilename(filename)
+            setPowerProfileModelFilename(filename, for: source)
         }
         if case .openAICompatible(let modelName) = profile {
-            setBatteryEndpointModelName(modelName)
+            setPowerProfileEndpointModelName(modelName, for: source)
         }
     }
 
-    func setPluggedInProfile(_ profile: PowerProfile) {
-        setPluggedInEngine(profile.engine)
-        if case .llama(let filename) = profile {
-            setPluggedInModelFilename(filename)
+    func setPowerProfileEngine(_ engine: SuggestionEngineKind, for source: PowerSource) {
+        switch source {
+        case .battery:
+            setPowerProfileField(\.batteryEngine, to: engine) { store.saveBatteryEngine($0) }
+        case .pluggedIn:
+            setPowerProfileField(\.pluggedInEngine, to: engine) { store.savePluggedInEngine($0) }
         }
-        if case .openAICompatible(let modelName) = profile {
-            setPluggedInEndpointModelName(modelName)
+    }
+
+    func setPowerProfileModelFilename(_ filename: String, for source: PowerSource) {
+        switch source {
+        case .battery:
+            setPowerProfileField(\.batteryModelFilename, to: filename) { store.saveBatteryModelFilename($0) }
+        case .pluggedIn:
+            setPowerProfileField(\.pluggedInModelFilename, to: filename) { store.savePluggedInModelFilename($0) }
         }
+    }
+
+    func setPowerProfileEndpointModelName(_ modelName: String, for source: PowerSource) {
+        switch source {
+        case .battery:
+            setPowerProfileField(\.batteryEndpointModelName, to: modelName) { store.saveBatteryEndpointModelName($0) }
+        case .pluggedIn:
+            setPowerProfileField(\.pluggedInEndpointModelName, to: modelName) { store.savePluggedInEndpointModelName($0) }
+        }
+    }
+
+    /// Publishes and persists one stored profile field, skipping a write that would not change it
+    /// so observers of the per-source fields are not woken by a no-op.
+    private func setPowerProfileField<Value: Equatable>(
+        _ field: ReferenceWritableKeyPath<SuggestionSettingsModel, Value>,
+        to value: Value,
+        save: (Value) -> Void
+    ) {
+        guard self[keyPath: field] != value else {
+            return
+        }
+
+        self[keyPath: field] = value
+        save(value)
     }
 
     /// Seeds each per-power-source profile from the active engine + model the first time the feature
     /// is configured, so the pickers default to something valid instead of an empty selection. Only
-    /// seeds a profile still at its pristine default (Open Source with no model chosen), so an
-    /// explicit Apple Intelligence or model choice is never overwritten on a later appearance.
+    /// an unconfigured profile is seeded, so an explicit Apple Intelligence or model choice is never
+    /// overwritten on a later appearance.
     func initializePowerProfiles(
         currentEngine: SuggestionEngineKind,
         currentModelFilename: String?,
         currentEndpointModelName: String? = nil
     ) {
-        if batteryEngine == .llamaOpenSource, batteryModelFilename.isEmpty {
-            setBatteryEngine(currentEngine)
+        for source in PowerSource.allCases where powerProfile(for: source).isUnconfigured {
+            setPowerProfileEngine(currentEngine, for: source)
             if currentEngine == .llamaOpenSource, let currentModelFilename {
-                setBatteryModelFilename(currentModelFilename)
+                setPowerProfileModelFilename(currentModelFilename, for: source)
             } else if currentEngine == .openAICompatible, let currentEndpointModelName {
-                setBatteryEndpointModelName(currentEndpointModelName)
-            }
-        }
-
-        if pluggedInEngine == .llamaOpenSource, pluggedInModelFilename.isEmpty {
-            setPluggedInEngine(currentEngine)
-            if currentEngine == .llamaOpenSource, let currentModelFilename {
-                setPluggedInModelFilename(currentModelFilename)
-            } else if currentEngine == .openAICompatible, let currentEndpointModelName {
-                setPluggedInEndpointModelName(currentEndpointModelName)
+                setPowerProfileEndpointModelName(currentEndpointModelName, for: source)
             }
         }
     }
@@ -986,33 +946,71 @@ final class SuggestionSettingsModel: ObservableObject {
         )
     }
 
-    private func setDoubleTapAcceptsEntireSuggestion(_ enabled: Bool) {
-        guard doubleTapAcceptsEntireSuggestion != enabled else {
+    func setTabLeavesSingleLineFields(_ enabled: Bool) {
+        guard tabLeavesSingleLineFields != enabled else {
             return
         }
-        doubleTapAcceptsEntireSuggestion = enabled
-        store.saveDoubleTapAcceptsEntireSuggestion(enabled)
+        tabLeavesSingleLineFields = enabled
+        store.saveTabLeavesSingleLineFields(enabled)
+    }
+
+    // MARK: - Accept shortcuts
+
+    var acceptanceKeyCode: CGKeyCode { acceptanceBinding.keyCode }
+    var acceptanceKeyModifiers: ShortcutModifierMask { acceptanceBinding.modifiers }
+    var acceptanceKeyLabel: String { acceptanceBinding.label }
+
+    /// The one-press Accept Entire Suggestion key, unbound while the slot is empty or holds the
+    /// double tap.
+    var fullAcceptanceKeyCode: CGKeyCode { fullAcceptanceShortcut.keyBinding.keyCode }
+    var fullAcceptanceKeyModifiers: ShortcutModifierMask { fullAcceptanceShortcut.keyBinding.modifiers }
+    var fullAcceptanceKeyLabel: String { fullAcceptanceShortcut.keyBinding.label }
+
+    /// Whether Accept Entire Suggestion is bound to a quick double press of the Accept Word key.
+    var doubleTapAcceptsEntireSuggestion: Bool { fullAcceptanceShortcut.isDoubleTap }
+
+    var globalToggleKeyCode: CGKeyCode { globalToggleBinding.keyCode }
+    var globalToggleKeyModifiers: ShortcutModifierMask { globalToggleBinding.modifiers }
+    var globalToggleKeyLabel: String { globalToggleBinding.label }
+
+    private var acceptanceShortcuts: AcceptanceShortcuts {
+        AcceptanceShortcuts(acceptWord: acceptanceBinding, acceptEntireSuggestion: fullAcceptanceShortcut)
+    }
+
+    /// Runs one transition over both accept shortcuts, then publishes and persists whichever side
+    /// it changed. Routing every edit through here is what keeps the pair from being saved in a
+    /// combination the transitions do not allow.
+    private func updateAcceptanceShortcuts(_ transition: (inout AcceptanceShortcuts) -> Void) {
+        var updated = acceptanceShortcuts
+        transition(&updated)
+
+        if fullAcceptanceShortcut != updated.acceptEntireSuggestion {
+            fullAcceptanceShortcut = updated.acceptEntireSuggestion
+            store.saveFullAcceptance(updated.acceptEntireSuggestion)
+        }
+        if acceptanceBinding != updated.acceptWord {
+            acceptanceBinding = updated.acceptWord
+            store.saveAcceptanceKey(updated.acceptWord)
+        }
     }
 
     /// Binds Accept Entire Suggestion to a double press of the Accept Word key, replacing any
     /// one-press key in that slot. Ignored while Accept Word is unbound, since there is no key to
     /// press twice.
     func setDoubleTapFullAcceptance() {
-        guard acceptanceKeyCode != Self.disabledKeyCode else { return }
-        setFullAcceptanceKey(keyCode: Self.disabledKeyCode, modifiers: [], label: Self.disabledKeyLabel)
-        setDoubleTapAcceptsEntireSuggestion(true)
+        updateAcceptanceShortcuts { $0.recordDoubleTap() }
     }
 
     /// True when the double-tap binding can actually fire. It rides on the Accept Word key, so it
     /// is inert while that key is unbound.
     var isDoubleTapFullAcceptanceActive: Bool {
-        doubleTapAcceptsEntireSuggestion && acceptanceKeyCode != Self.disabledKeyCode
+        acceptanceShortcuts.isDoubleTapActive
     }
 
     /// The Accept Entire Suggestion shortcut as users should read it: the one-press key, or the
     /// Accept Word key written twice ("Tab Tab").
     var fullAcceptanceDisplayLabel: String {
-        isDoubleTapFullAcceptanceActive ? "\(acceptanceKeyLabel) \(acceptanceKeyLabel)" : fullAcceptanceKeyLabel
+        acceptanceShortcuts.acceptEntireSuggestionDisplayLabel
     }
 
     /// What accepts the whole suggestion in one app when it inherits the global shortcut. The
@@ -1020,24 +1018,33 @@ final class SuggestionSettingsModel: ObservableObject {
     /// override changes it too, and disabling Accept Word there leaves no double tap at all.
     func inheritedFullAcceptanceDisplayLabel(forBundleIdentifier bundleIdentifier: String?) -> String {
         let fullAccept = resolvedFullAcceptBinding(forBundleIdentifier: bundleIdentifier)
-        guard doubleTapAcceptsEntireSuggestion, fullAccept.keyCode == Self.disabledKeyCode else {
+        guard fullAcceptanceShortcut.isDoubleTap, !fullAccept.isBound else {
             return fullAccept.label
         }
         let accept = resolvedAcceptBinding(forBundleIdentifier: bundleIdentifier)
-        guard accept.keyCode != Self.disabledKeyCode else { return fullAccept.label }
+        guard accept.isBound else { return fullAccept.label }
         return "\(accept.label) \(accept.label)"
     }
 
     /// Whether any shortcut accepts the whole suggestion, so views can offer Clear.
     var hasFullAcceptanceShortcut: Bool {
-        isDoubleTapFullAcceptanceActive || fullAcceptanceKeyCode != Self.disabledKeyCode
+        acceptanceShortcuts.hasAcceptEntireSuggestionShortcut
+    }
+
+    /// Whether Accept Word still holds the factory key, so views can hide Reset.
+    var isAcceptanceShortcutDefault: Bool {
+        acceptanceShortcuts.isAcceptWordFactoryDefault
     }
 
     /// Whether the slot still holds the factory one-press key, so views can hide Reset.
     var isFullAcceptanceShortcutDefault: Bool {
-        !isDoubleTapFullAcceptanceActive
-            && fullAcceptanceKeyCode == Self.defaultFullAcceptanceKeyCode
-            && fullAcceptanceKeyModifiers.isEmpty
+        acceptanceShortcuts.isAcceptEntireSuggestionFactoryDefault
+    }
+
+    /// The Accept Word key offered to the Accept Entire Suggestion recorder as a double press, or
+    /// `nil` while Accept Word is unbound.
+    var doubleTapRecordingKey: SuggestionShortcutBindingSettings? {
+        acceptanceShortcuts.doubleTapRecordingKey
     }
 
     func setAutoAcceptTrailingPunctuation(_ enabled: Bool) {
@@ -1076,6 +1083,30 @@ final class SuggestionSettingsModel: ObservableObject {
         }
         fadeInSuggestions = enabled
         store.saveFadeInSuggestions(enabled)
+    }
+
+    func setGhostTextBold(_ enabled: Bool) {
+        guard isGhostTextBold != enabled else {
+            return
+        }
+        isGhostTextBold = enabled
+        store.saveGhostTextBold(enabled)
+    }
+
+    func setGhostTextItalic(_ enabled: Bool) {
+        guard isGhostTextItalic != enabled else {
+            return
+        }
+        isGhostTextItalic = enabled
+        store.saveGhostTextItalic(enabled)
+    }
+
+    func setMatchesHostTextSize(_ enabled: Bool) {
+        guard matchesHostTextSize != enabled else {
+            return
+        }
+        matchesHostTextSize = enabled
+        store.saveMatchesHostTextSize(enabled)
     }
 
     func setFadeInDurationSeconds(_ seconds: Double) {
@@ -1170,25 +1201,6 @@ final class SuggestionSettingsModel: ObservableObject {
         store.saveSuggestInIntegratedTerminals(enabled)
     }
 
-    func setApplicationDisabled(
-        bundleIdentifier: String?,
-        displayName: String,
-        disabled: Bool
-    ) {
-        guard let normalizedBundleIdentifier = SuggestionSettingsStore.normalizedBundleIdentifier(bundleIdentifier) else {
-            return
-        }
-
-        if disabled {
-            disableApplication(
-                bundleIdentifier: normalizedBundleIdentifier,
-                displayName: displayName
-            )
-        } else {
-            removeDisabledApplication(bundleIdentifier: normalizedBundleIdentifier)
-        }
-    }
-
     func disableApplication(
         bundleIdentifier: String,
         displayName: String
@@ -1205,11 +1217,7 @@ final class SuggestionSettingsModel: ObservableObject {
             bundleIdentifier: normalizedBundleIdentifier,
             displayName: normalizedDisplayName
         )
-        var updatedRulesByBundleIdentifier = Dictionary(
-            uniqueKeysWithValues: disabledAppRules.map { ($0.bundleIdentifier, $0) }
-        )
-        updatedRulesByBundleIdentifier[normalizedBundleIdentifier] = rule
-        let updatedRules = SuggestionSettingsStore.sortedDisabledAppRules(Array(updatedRulesByBundleIdentifier.values))
+        let updatedRules = SuggestionSettingsStore.upserting(rule, into: disabledAppRules)
 
         guard disabledAppRules != updatedRules else {
             return
@@ -1279,11 +1287,11 @@ final class SuggestionSettingsModel: ObservableObject {
         }
 
         let accept = resolvedAcceptBinding(forBundleIdentifier: bundleIdentifier)
-        if accept.keyCode != Self.disabledKeyCode {
+        if accept.isBound {
             return accept.label
         }
         let fullAccept = resolvedFullAcceptBinding(forBundleIdentifier: bundleIdentifier)
-        if fullAccept.keyCode != Self.disabledKeyCode {
+        if fullAccept.isBound {
             return fullAccept.label
         }
         return nil
@@ -1296,7 +1304,7 @@ final class SuggestionSettingsModel: ObservableObject {
     /// Inline commands require word accept, independent of the ghost-text hint preference.
     func emojiPickerAcceptKeyLabel(forBundleIdentifier bundleIdentifier: String?) -> String? {
         let accept = resolvedAcceptBinding(forBundleIdentifier: bundleIdentifier)
-        return accept.keyCode == Self.disabledKeyCode ? nil : accept.label
+        return accept.isBound ? accept.label : nil
     }
 
     var emojiPickerAcceptKeyLabel: String? {
@@ -1393,17 +1401,15 @@ final class SuggestionSettingsModel: ObservableObject {
         setRules(customRules.filter { $0 != rule })
     }
 
-    /// Restores the baseline rule set, which is currently empty (rules are opt-in). See
-    /// `CustomRulesCatalog.defaultRules`. Named for the UI affordance ("Clear"): if that baseline is
-    /// ever made non-empty, revisit this name and the editor's button label together.
-    func clearRules() {
+    /// Restores `CustomRulesCatalog.defaultRules`, which is empty because rules are opt-in.
+    func resetRules() {
         setRules(CustomRulesCatalog.defaultRules)
     }
 
-    /// All extended-context mutations funnel through here so storage stays bounded — leading and
-    /// trailing whitespace is trimmed and the body is hard-capped at
-    /// `maximumExtendedContextCharacters` so a runaway paste cannot blow out the model's context
-    /// window on every subsequent request.
+    /// All extended-context mutations funnel through here so storage stays bounded: the body is
+    /// hard-capped at `maximumExtendedContextCharacters` so a runaway paste cannot blow out the
+    /// model's context window on every subsequent request. Whitespace is deliberately not trimmed,
+    /// because the editor writes back on every keystroke and a trim would eat a trailing space.
     func setExtendedContext(_ context: String) {
         let normalized = SuggestionSettingsStore.normalizedExtendedContext(context)
         guard extendedContext != normalized else {
@@ -1434,94 +1440,54 @@ final class SuggestionSettingsModel: ObservableObject {
         setLanguages(responseLanguages.filter { $0 != language })
     }
 
-    /// Restores the baseline (empty) language set. Named for the editor's "Clear" affordance.
-    func clearLanguages() {
+    /// Restores `LanguageCatalog.defaultLanguages`, the set a fresh install starts with.
+    func resetLanguages() {
         setLanguages(LanguageCatalog.defaultLanguages)
     }
 
     func setAcceptanceKey(keyCode: CGKeyCode, modifiers: ShortcutModifierMask, label: String) {
-        let normalizedModifiers = keyCode == Self.disabledKeyCode ? [] : modifiers
-        guard acceptanceKeyCode != keyCode
-            || acceptanceKeyModifiers != normalizedModifiers
-            || acceptanceKeyLabel != label
-        else {
-            return
-        }
+        let binding = SuggestionShortcutBindingSettings(recordedKeyCode: keyCode, modifiers: modifiers, label: label)
+        updateAcceptanceShortcuts { $0.recordAcceptWord(binding) }
+    }
 
-        // Two bindings on the same `(keyCode, modifiers)` would both fire on the same press,
-        // so clear the other side to keep classification unambiguous. We only treat it as a
-        // conflict when both the key and the modifier set match — `Tab` and `⇧Tab` are now
-        // distinct bindings and may coexist.
-        if keyCode != Self.disabledKeyCode,
-           keyCode == fullAcceptanceKeyCode,
-           normalizedModifiers == fullAcceptanceKeyModifiers {
-            clearFullAcceptanceKey()
-        }
-
-        acceptanceKeyCode = keyCode
-        acceptanceKeyModifiers = normalizedModifiers
-        acceptanceKeyLabel = label
-        store.saveAcceptanceKey(keyCode: keyCode, modifiers: normalizedModifiers, label: label)
+    func resetAcceptanceKey() {
+        updateAcceptanceShortcuts { $0.resetAcceptWord() }
     }
 
     func clearAcceptanceKey() {
-        // The double-tap binding is a double press of this key, so it goes away with it rather than
-        // reappearing unexpectedly when a new Accept Word key is recorded later.
-        setDoubleTapAcceptsEntireSuggestion(false)
-        setAcceptanceKey(keyCode: Self.disabledKeyCode, modifiers: [], label: Self.disabledKeyLabel)
+        updateAcceptanceShortcuts { $0.clearAcceptWord() }
     }
 
     func setFullAcceptanceKey(keyCode: CGKeyCode, modifiers: ShortcutModifierMask, label: String) {
-        // A real key takes the slot over from a double tap. Unbinding leaves the flag alone so
-        // `setDoubleTapFullAcceptance` can clear the key without undoing itself.
-        if keyCode != Self.disabledKeyCode {
-            setDoubleTapAcceptsEntireSuggestion(false)
-        }
-        let normalizedModifiers = keyCode == Self.disabledKeyCode ? [] : modifiers
-        guard fullAcceptanceKeyCode != keyCode
-            || fullAcceptanceKeyModifiers != normalizedModifiers
-            || fullAcceptanceKeyLabel != label
-        else {
-            return
-        }
+        let binding = SuggestionShortcutBindingSettings(recordedKeyCode: keyCode, modifiers: modifiers, label: label)
+        updateAcceptanceShortcuts { $0.recordAcceptEntireSuggestion(binding) }
+    }
 
-        if keyCode != Self.disabledKeyCode,
-           keyCode == acceptanceKeyCode,
-           normalizedModifiers == acceptanceKeyModifiers {
-            clearAcceptanceKey()
-        }
-
-        fullAcceptanceKeyCode = keyCode
-        fullAcceptanceKeyModifiers = normalizedModifiers
-        fullAcceptanceKeyLabel = label
-        store.saveFullAcceptanceKey(keyCode: keyCode, modifiers: normalizedModifiers, label: label)
+    func resetFullAcceptanceKey() {
+        updateAcceptanceShortcuts { $0.resetAcceptEntireSuggestion() }
     }
 
     func clearFullAcceptanceKey() {
-        setDoubleTapAcceptsEntireSuggestion(false)
-        setFullAcceptanceKey(keyCode: Self.disabledKeyCode, modifiers: [], label: Self.disabledKeyLabel)
+        updateAcceptanceShortcuts { $0.clearAcceptEntireSuggestion() }
     }
 
-    /// Persists a new global-toggle hotkey. Modifiers are normalized to empty when the key code is
-    /// `disabledKeyCode` so the listener tap can rely on `(disabled, [])` meaning "do not install
-    /// the tap at all" without inspecting the modifier set separately.
     func setGlobalToggleKey(keyCode: CGKeyCode, modifiers: ShortcutModifierMask, label: String) {
-        let normalizedModifiers = keyCode == Self.disabledKeyCode ? [] : modifiers
-        guard globalToggleKeyCode != keyCode
-            || globalToggleKeyModifiers != normalizedModifiers
-            || globalToggleKeyLabel != label
-        else {
-            return
-        }
-
-        globalToggleKeyCode = keyCode
-        globalToggleKeyModifiers = normalizedModifiers
-        globalToggleKeyLabel = label
-        store.saveGlobalToggleKey(keyCode: keyCode, modifiers: normalizedModifiers, label: label)
+        updateGlobalToggleBinding(
+            SuggestionShortcutBindingSettings(recordedKeyCode: keyCode, modifiers: modifiers, label: label)
+        )
     }
 
     func clearGlobalToggleKey() {
-        setGlobalToggleKey(keyCode: Self.disabledKeyCode, modifiers: [], label: Self.disabledKeyLabel)
+        updateGlobalToggleBinding(.unbound)
+    }
+
+    private func updateGlobalToggleBinding(_ binding: SuggestionShortcutBindingSettings) {
+        guard globalToggleBinding != binding else {
+            return
+        }
+
+        globalToggleBinding = binding
+        store.saveGlobalToggleKey(binding)
     }
 
     // MARK: - Per-app shortcut overrides
@@ -1542,26 +1508,16 @@ final class SuggestionSettingsModel: ObservableObject {
         modifiers: ShortcutModifierMask,
         label: String
     ) {
-        guard var override = perAppOverrideForMutation(
+        setPerAppBinding(
+            \.acceptance,
+            to: SuggestionShortcutBindingSettings(recordedKeyCode: keyCode, modifiers: modifiers, label: label),
             bundleIdentifier: bundleIdentifier,
             displayName: displayName
-        ) else { return }
-        let normalizedModifiers = keyCode == Self.disabledKeyCode ? [] : modifiers
-        override.acceptance = SuggestionShortcutBindingSettings(
-            keyCode: keyCode,
-            modifiers: normalizedModifiers,
-            label: label
         )
-        upsertPerAppOverride(override)
     }
 
     func clearPerAppAcceptKey(bundleIdentifier: String) {
-        guard let normalizedBundleIdentifier = SuggestionSettingsStore.normalizedBundleIdentifier(bundleIdentifier),
-              var override = existingPerAppOverride(bundleIdentifier: normalizedBundleIdentifier) else {
-            return
-        }
-        override.acceptance = nil
-        upsertPerAppOverride(override)
+        clearPerAppBinding(\.acceptance, bundleIdentifier: bundleIdentifier)
     }
 
     func setPerAppFullAcceptKey(
@@ -1571,25 +1527,43 @@ final class SuggestionSettingsModel: ObservableObject {
         modifiers: ShortcutModifierMask,
         label: String
     ) {
+        setPerAppBinding(
+            \.fullAcceptance,
+            to: SuggestionShortcutBindingSettings(recordedKeyCode: keyCode, modifiers: modifiers, label: label),
+            bundleIdentifier: bundleIdentifier,
+            displayName: displayName
+        )
+    }
+
+    func clearPerAppFullAcceptKey(bundleIdentifier: String) {
+        clearPerAppBinding(\.fullAcceptance, bundleIdentifier: bundleIdentifier)
+    }
+
+    private typealias PerAppBindingSlot = WritableKeyPath<PerAppShortcutOverride, SuggestionShortcutBindingSettings?>
+
+    /// Pins one action for one app, tracking the app first if it is not tracked yet. An unbound
+    /// binding is an explicit "no key here" and differs from clearing the slot, which inherits.
+    private func setPerAppBinding(
+        _ slot: PerAppBindingSlot,
+        to binding: SuggestionShortcutBindingSettings,
+        bundleIdentifier: String,
+        displayName: String
+    ) {
         guard var override = perAppOverrideForMutation(
             bundleIdentifier: bundleIdentifier,
             displayName: displayName
         ) else { return }
-        let normalizedModifiers = keyCode == Self.disabledKeyCode ? [] : modifiers
-        override.fullAcceptance = SuggestionShortcutBindingSettings(
-            keyCode: keyCode,
-            modifiers: normalizedModifiers,
-            label: label
-        )
+        override[keyPath: slot] = binding
         upsertPerAppOverride(override)
     }
 
-    func clearPerAppFullAcceptKey(bundleIdentifier: String) {
+    /// Returns one action to inheriting the global shortcut. Does nothing for an untracked app.
+    private func clearPerAppBinding(_ slot: PerAppBindingSlot, bundleIdentifier: String) {
         guard let normalizedBundleIdentifier = SuggestionSettingsStore.normalizedBundleIdentifier(bundleIdentifier),
               var override = existingPerAppOverride(bundleIdentifier: normalizedBundleIdentifier) else {
             return
         }
-        override.fullAcceptance = nil
+        override[keyPath: slot] = nil
         upsertPerAppOverride(override)
     }
 
@@ -1626,9 +1600,7 @@ final class SuggestionSettingsModel: ObservableObject {
 
     /// Inherited-only rows remain until the user removes the tracked app explicitly.
     private func upsertPerAppOverride(_ override: PerAppShortcutOverride) {
-        var byBundle = Dictionary(uniqueKeysWithValues: perAppShortcutOverrides.map { ($0.bundleIdentifier, $0) })
-        byBundle[override.bundleIdentifier] = override
-        let updated = SuggestionSettingsStore.sortedPerAppShortcutOverrides(Array(byBundle.values))
+        let updated = SuggestionSettingsStore.upserting(override, into: perAppShortcutOverrides)
         guard perAppShortcutOverrides != updated else { return }
         perAppShortcutOverrides = updated
         store.savePerAppShortcutOverrides(updated)
@@ -1685,11 +1657,10 @@ final class SuggestionSettingsModel: ObservableObject {
         modifiers: ShortcutModifierMask,
         excluding action: ShortcutAction
     ) -> String? {
-        guard keyCode != Self.disabledKeyCode else { return nil }
+        guard keyCode != SuggestionSettingsStore.disabledKeyCode else { return nil }
 
         for other in ShortcutAction.allCases where other != action {
-            let binding = shortcutBinding(for: other)
-            if binding.keyCode == keyCode, binding.modifiers == modifiers {
+            if shortcutBinding(for: other).matches(keyCode: keyCode, modifiers: modifiers) {
                 return other.displayName
             }
         }
@@ -1703,7 +1674,7 @@ final class SuggestionSettingsModel: ObservableObject {
         modifiers: ShortcutModifierMask,
         excluding action: ShortcutAction
     ) -> String? {
-        guard keyCode != Self.disabledKeyCode else { return nil }
+        guard keyCode != SuggestionSettingsStore.disabledKeyCode else { return nil }
 
         // Resolve inherited bindings too; an override can collide with the other action's global key.
         if action != .acceptWord {
@@ -1720,33 +1691,30 @@ final class SuggestionSettingsModel: ObservableObject {
         }
 
         // The global toggle tap would consume a matching per-app accept key first.
-        if globalToggleKeyCode == keyCode, globalToggleKeyModifiers == modifiers {
+        if globalToggleBinding.matches(keyCode: keyCode, modifiers: modifiers) {
             return ShortcutAction.toggleTabby.displayName
         }
         return nil
     }
 
-    private func shortcutBinding(for action: ShortcutAction) -> (keyCode: CGKeyCode, modifiers: ShortcutModifierMask) {
+    private func shortcutBinding(for action: ShortcutAction) -> SuggestionShortcutBindingSettings {
         switch action {
         case .acceptWord:
-            return (acceptanceKeyCode, acceptanceKeyModifiers)
+            return acceptanceBinding
         case .acceptEntireSuggestion:
-            return (fullAcceptanceKeyCode, fullAcceptanceKeyModifiers)
+            return fullAcceptanceShortcut.keyBinding
         case .toggleTabby:
-            return (globalToggleKeyCode, globalToggleKeyModifiers)
+            return globalToggleBinding
         }
     }
 }
 
 extension SuggestionSettingsModel: SuggestionSettingsProviding {
     var snapshotPublisher: AnyPublisher<SuggestionSettingsSnapshot, Never> {
-        // The publisher count creeps up as we add settings, but Combine caps each operator at 4
-        // upstreams. Group related settings into nested combiners so the shape stays readable.
-        // `presentationToggles` carries the visual-pipeline knobs (clipboard, fast mode, mirror
-        // preference); they share the property of "affects how/when suggestions are shown".
-        //
-        // The outer CombineLatest4 is at the cap, so `$acceptanceGranularity` is layered above it
-        // via a second CombineLatest to avoid restructuring the existing groupings.
+        // Combine caps each operator at four upstreams, so related settings are grouped into
+        // nested combiners. Every value is read from the emitted tuple rather than from `self`:
+        // `@Published` publishes from `willSet`, so the model still holds the previous value while
+        // a subscriber runs.
         let primary = Publishers.CombineLatest4(
             Publishers.CombineLatest4(
                 Publishers.CombineLatest($isGloballyEnabled, $pauseState),
@@ -1754,7 +1722,7 @@ extension SuggestionSettingsModel: SuggestionSettingsProviding {
                 $selectedEngine,
                 $selectedWordCountPreset
             ),
-            // Group the typo settings into one inner publisher so the presentation slot stays at
+            // The three typo settings share one inner publisher so this slot stays within
             // Combine's four-upstream cap while carrying the full correction policy.
             Publishers.CombineLatest4(
                 $isClipboardContextEnabled,
@@ -1789,10 +1757,7 @@ extension SuggestionSettingsModel: SuggestionSettingsProviding {
                 )
             )
         )
-        // The outer CombineLatest stack is already at Combine's per-operator cap, so each new
-        // top-level setting gets layered above via another `CombineLatest`. `extendedContext` joins
-        // alongside `acceptanceGranularity` here for the same reason. The three custom-range fields
-        // travel together as a single tuple so they only cost one slot in this outer layer.
+        // The three custom-range fields travel together so they cost one slot in the outer layer.
         let customRange = Publishers.CombineLatest3(
             $isUsingCustomWordCountRange,
             $customWordCountLowWords,
@@ -1800,10 +1765,11 @@ extension SuggestionSettingsModel: SuggestionSettingsProviding {
         )
         // What a press of an accept key does: how much one press takes, whether a double tap takes
         // the rest, and which apps keep their own Accept Entire Suggestion binding instead.
-        let acceptance = Publishers.CombineLatest3(
+        let acceptance = Publishers.CombineLatest4(
             $acceptanceGranularity,
-            $doubleTapAcceptsEntireSuggestion,
-            $perAppShortcutOverrides
+            $fullAcceptanceShortcut.map { $0.isDoubleTap },
+            $perAppShortcutOverrides,
+            $tabLeavesSingleLineFields
         )
         // The outer `CombineLatest4` is full, so these settings share its grouped publisher slot.
         return Publishers.CombineLatest4(
@@ -1820,17 +1786,18 @@ extension SuggestionSettingsModel: SuggestionSettingsProviding {
             customRange
         )
             .map { primaryTuple, acceptanceTuple, extendedContextTuple, customRangeTuple in
-                let (combinedSettings, presentationToggles, profile, timing) = primaryTuple
+                let (combinedSettings, contextToggles, profile, timing) = primaryTuple
                 let (globalState, disabledAppRules, engine, wordCountPreset) = combinedSettings
                 let (globallyEnabled, pauseState) = globalState
-                let (clipboardContextEnabled, fastModeEnabled, mirrorPreference, typoToggles) = presentationToggles
+                let (clipboardContextEnabled, fastModeEnabled, mirrorPreference, typoToggles) = contextToggles
                 let (suppressOnTypo, offerCorrections, automaticallyFixTypos) = typoToggles
                 let (userName, customRules, responseLanguages, enabledSpellingDictionaryCodes) = profile
                 let (debounce, focusPoll, generationToggles, acceptToggles) = timing
                 let (multiLine, suggestWithinWords, showFollowingWords) = generationToggles
                 let (autoAcceptPunctuation, addSpaceAfterAccept, streamWhileGenerating, predictAhead) = acceptToggles
                 let (isCustomActive, customLow, customHigh) = customRangeTuple
-                let (granularity, doubleTapAcceptsEntireSuggestion, perAppOverrides) = acceptanceTuple
+                let (granularity, doubleTapAcceptsEntireSuggestion, perAppOverrides, tabLeavesSingleLineFields) =
+                    acceptanceTuple
                 let (extendedContext, suggestInIntegratedTerminals, surfaceContextEnabled, powerToggles) =
                     extendedContextTuple
                 let (lowPowerModeAutoDisableEnabled, phraseMemoryEnabled) = powerToggles
@@ -1868,6 +1835,7 @@ extension SuggestionSettingsModel: SuggestionSettingsProviding {
                     enabledSpellingDictionaryCodes: enabledSpellingDictionaryCodes,
                     automaticallyFixTypos: automaticallyFixTypos,
                     doubleTapAcceptsEntireSuggestion: doubleTapAcceptsEntireSuggestion,
+                    tabLeavesSingleLineFields: tabLeavesSingleLineFields,
                     fullAcceptanceOverrideBundleIdentifiers:
                         PerAppShortcutOverride.bundleIdentifiersOverridingFullAcceptance(in: perAppOverrides)
                 )

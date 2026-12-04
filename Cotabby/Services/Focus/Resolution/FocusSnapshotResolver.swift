@@ -9,40 +9,23 @@ import Logging
 /// polling shell in `FocusTracker`.
 @MainActor
 struct FocusSnapshotResolver {
-    private let geometryResolver: AXTextGeometryResolver
+    private let geometryResolver = AXTextGeometryResolver()
 
-    /// Throttle window for the deep caret BFS. ~100ms keeps the walk off the per-keystroke hot path
-    /// in Chromium editors while staying short enough that caret lag during fast typing stays minor.
-    private static let deepWalkThrottleInterval: TimeInterval = 0.1
-    /// Maximum UTF-16 units kept on each side of the caret in focus snapshots.
-    ///
-    /// The prompt builder uses a much smaller suffix of `precedingText`, and autocomplete only needs
-    /// a short trailing window for normalization. Keeping the focus snapshot bounded prevents a
-    /// large editor buffer from flowing through equality checks, Combine publishes, and stale-result
-    /// signatures on every AX refresh.
-    ///
-    /// Internal (not private) so the caret layout repair can detect "the captured prefix filled the
-    /// window and may not start at the document start" — laying out a mid-document prefix would
-    /// produce meaningless wrap/Y geometry, so that case must be rejected.
-    ///
-    /// `nonisolated` because it is an immutable `Int`, safe from any context, and the pure
-    /// `nonisolated` line-margin key helpers below read it; inheriting the resolver's main-actor
-    /// isolation made that read an error in the Swift 6 language mode.
-    nonisolated static let focusedTextContextWindowUTF16 = FocusedInputSnapshot.textWindowUTF16
     /// The longest value `restoringBlockBreaks` reads to put a web field's paragraph breaks back.
     static let blockBreakAlignmentMaximumUTF16 = 16_384
 
     /// Carries deep-walk throttle state across the value-typed resolver's non-mutating polls.
-    private let deepWalkThrottle = DeepGeometryWalkThrottle()
+    private let deepWalkThrottle = FocusSessionWalkThrottle<CaretGeometryResult?>()
 
     /// Same lifetime trick for the Branch 2.5 static-text-run walk: collected run frames are
     /// reused across polls of one field instead of re-walking up to ~300 nodes per tick.
-    private let staticRunWalkThrottle = StaticTextRunWalkThrottle()
+    private let staticRunWalkThrottle = FocusSessionWalkThrottle<[StaticTextRun]>()
 
     /// Session-scoped caches for AX reads that are invariant while focus stays in one field.
     /// Secure-field verdicts gate whether Cotabby operates at all, so they are scoped to the
     /// focus-change sequence rather than raw element identity, which CFHash can recycle across
-    /// fields (see `FocusSessionScopedCache`).
+    /// fields (see `FocusSessionScopedCache`). The secure cache holds the label half of the
+    /// verdict, or `true` once the role pair has shown the field secure (sticky for the session).
     private let secureFieldVerdictCache = FocusSessionScopedCache<Bool>()
     private let terminalDetectionCache = FocusSessionScopedCache<Bool>()
     /// The other offer field's value, read once per focus session: it cannot change while focus
@@ -51,17 +34,24 @@ struct FocusSnapshotResolver {
     /// Attribute-name lists per element, re-read at most every couple of seconds (see the type).
     private let attributeNameCache = AXAttributeNameCache()
     private let fieldNameCache = AXFieldNameCache()
-    /// The label and DOM-id reads behind `CredentialFieldDetector`: up to four AX round trips that
-    /// would otherwise repeat on every poll of every single-line field, for values that rarely
-    /// change while focus stays in one field. A navigation that reuses the element changes the URL,
-    /// title or placeholder, which starts a new focus session and so a fresh read. A field
+    /// The label and DOM-id reads behind `CredentialFieldDetector` and `SearchFieldDetector`: up to
+    /// four AX round trips that would otherwise repeat on every poll of every single-line field,
+    /// for values that rarely change while focus stays in one field. A navigation that reuses the
+    /// element changes the URL, title or placeholder, which starts a new focus session and so a fresh read. A field
     /// relabelled in place (a reused input whose aria-label turns it into a code box) changes none
-    /// of those, so a reading is also refreshed after `credentialLabelRefreshInterval`.
-    private let credentialLabelCache = FocusSessionScopedCache<CredentialFieldLabelReading>()
-    /// How long a credential label reading is trusted within one focus session. One second bounds
+    /// of those, so a reading is also refreshed after `fieldLabelRefreshInterval`.
+    private let fieldLabelCache = FocusSessionScopedCache<FieldLabelReading>()
+    /// How long a field label reading is trusted within one focus session. One second bounds
     /// how long an in-place relabel goes unnoticed, while the reads run about a dozen times less
     /// often than the 80 ms active poll.
-    static let credentialLabelRefreshInterval: TimeInterval = 1
+    static let fieldLabelRefreshInterval: TimeInterval = 1
+    /// Whether a single-line field sits inside a web page (`AXHelper.isInsideWebArea`), which
+    /// `SearchFieldDetector` needs to tell page content from browser and native UI. Asked only for
+    /// fields that already look like search boxes (see `SearchFieldDetector.isSearchField`). An
+    /// element's ancestry cannot change while it stays the same element, and the climb is one AX
+    /// round trip pair per level (~30 levels in web apps), so it is paid at most once per focus
+    /// session per field.
+    private let webAreaAncestryCache = FocusSessionScopedCache<Bool>()
     /// The text margin the caret's paragraph wraps to, which a field's `AXFrame` does not reveal
     /// (Word's frame is the page edge, not the text margin). Up to three AX round trips, so each
     /// result is cached per focus session *and* per paragraph: the margin changes between an indented
@@ -72,8 +62,8 @@ struct FocusSnapshotResolver {
     /// Every parameterized attribute `resolveLineContentEdges` needs. All three must be
     /// advertised before it runs; see that method for why an ungated call is a stall risk.
     private static let lineGeometryAttributes = [
-        "AXLineForIndex",
-        "AXRangeForLine",
+        kAXLineForIndexParameterizedAttribute as String,
+        kAXRangeForLineParameterizedAttribute as String,
         kAXBoundsForRangeParameterizedAttribute as String
     ]
 
@@ -92,11 +82,7 @@ struct FocusSnapshotResolver {
     /// Seconds since boot, for the credential label refresh. Injected so tests can step time.
     private let uptime: () -> TimeInterval
 
-    init(
-        geometryResolver: AXTextGeometryResolver? = nil,
-        uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
-    ) {
-        self.geometryResolver = geometryResolver ?? AXTextGeometryResolver()
+    init(uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.uptime = uptime
     }
 
@@ -151,14 +137,18 @@ struct FocusSnapshotResolver {
             deepDescendants: deepDescendants,
             focusChangeSequence: focusChangeSequence
         )
-        let resolution = candidateResolution.resolution
 
-        guard let resolvedCandidate = candidateResolution.resolvedCandidate else {
-            CotabbyLogger.focus.trace("Focus unsupported in \(applicationName): \(resolution.unsupportedReason)")
+        let resolvedCandidate: AXFocusCandidate
+        switch candidateResolution {
+        case .resolved(let candidate):
+            resolvedCandidate = candidate
+        case .unresolved(let bestPartial):
+            let reason = FocusCapabilityResolver.unsupportedReason(bestPartial: bestPartial)
+            CotabbyLogger.focus.trace("Focus unsupported in \(applicationName): \(reason)")
             return FocusSnapshot(
                 applicationName: applicationName,
                 bundleIdentifier: bundleIdentifier,
-                capability: .unsupported(resolution.unsupportedReason),
+                capability: .unsupported(reason),
                 context: nil
             )
         }
@@ -220,7 +210,7 @@ struct FocusSnapshotResolver {
         //   3. deep (any)          (only reached when primary is `.estimated`/unknown)
         //   4. primary (any, fallback)
         // The walk is skipped whenever primary geometry is already trustworthy (`.exact`/`.derived`),
-        // and otherwise throttled to one BFS per `deepWalkThrottleInterval` while focus stays in the
+        // and otherwise throttled to one BFS per `walkThrottleInterval` while focus stays in the
         // same field, so the ~200-node walk does not run on every keystroke and pin a CPU core.
         // Within the window we reuse the previous deep result, which can trail the live caret by up
         // to one throttle interval of fast typing.
@@ -232,9 +222,9 @@ struct FocusSnapshotResolver {
         ) {
             deepResult = nil
         } else {
-            deepResult = deepWalkThrottle.result(
+            deepResult = deepWalkThrottle.value(
                 focusChangeSequence: focusChangeSequence,
-                interval: Self.deepWalkThrottleInterval
+                interval: AXTextGeometryResolver.walkThrottleInterval
             ) {
                 resolveDeepGeometrySource(
                     focusedElement: focusedElement,
@@ -371,6 +361,7 @@ struct FocusSnapshotResolver {
             observedContentEdges: observedContentEdges,
             precedingText: nsValue.substring(to: safeSelectionLocation),
             trailingText: nsValue.substring(from: trailingStart),
+            trailingTextUnavailable: resolvedCandidate.trailingTextUnavailable,
             selection: contextWindow.selection,
             isSecure: resolvedCandidate.isSecure,
             isIntegratedTerminal: isIntegratedTerminal,
@@ -411,8 +402,8 @@ struct FocusSnapshotResolver {
     }
 
     /// Why a field Cotabby can read is still one it must not complete in, or nil when it may: a
-    /// secure field, one of Mail's header rows, a sign-in or verification field, or a field with
-    /// text selected.
+    /// secure field, one of Mail's header rows, a sign-in or verification field, a search box, or a
+    /// field with text selected.
     private func blockedReason(
         for candidate: AXFocusCandidate,
         bundleIdentifier: String,
@@ -439,7 +430,7 @@ struct FocusSnapshotResolver {
         // most once a second per field; the typed text is checked on every poll, since typing
         // "alice@" is what reveals an unlabelled address box.
         if CredentialFieldDetector.mightBeCredentialField(role: candidate.role) {
-            let labelReading = credentialLabelReading(for: candidate, focusChangeSequence: focusChangeSequence)
+            let labelReading = fieldLabelReading(for: candidate, focusChangeSequence: focusChangeSequence)
             if CredentialFieldDetector.isCredentialField(
                 role: candidate.role,
                 labels: labelReading.labels,
@@ -447,6 +438,35 @@ struct FocusSnapshotResolver {
                 text: candidate.textValue
             ) {
                 return CredentialFieldDetector.blockedReason
+            }
+        }
+
+        // Search boxes take a query, not prose. Same cached label reading as above. Whether the
+        // field is inside a web page is what keeps every browser's address bar supported, listed
+        // browser or not (see `SearchFieldDetector`); `vendsDOMAttributes` cannot answer that,
+        // since Chrome's omnibox vends a DOM id too.
+        if SearchFieldDetector.mightBeSearchField(role: candidate.role) {
+            let labelReading = fieldLabelReading(for: candidate, focusChangeSequence: focusChangeSequence)
+            let signal = SearchFieldDetector.signal(
+                role: candidate.role,
+                subrole: candidate.subrole,
+                labels: labelReading.labels,
+                domIdentifier: labelReading.domIdentifier
+            )
+            // The ancestry climb runs inside the closure, so a field with no search signal (every
+            // ordinary form input) pays no AX read for it at all.
+            if SearchFieldDetector.isSearchField(
+                signal: signal,
+                isBrowser: BrowserAppDetector.isBrowser(bundleIdentifier: bundleIdentifier),
+                isInWebPage: {
+                    webAreaAncestryCache.value(
+                        forKey: candidate.elementIdentifier, focusChangeSequence: focusChangeSequence
+                    ) {
+                        AXHelper.isInsideWebArea(candidate.element)
+                    }
+                }
+            ) {
+                return SearchFieldDetector.blockedReason
             }
         }
 
@@ -545,7 +565,7 @@ struct FocusSnapshotResolver {
                     caretHeight: caretHeight,
                     supportedParameterizedAttributes: candidate.supportedParameterizedAttributes,
                     anchorFrame: candidate.elementFrameRect ?? candidate.inputFrameRect,
-                    allowsTextMarkerLine: caret.quality == .exact && caret.sourceDetail == "text-marker",
+                    allowsTextMarkerLine: caret.quality == .exact && caret.sourceDetail == .textMarker,
                     caretRect: caretRect,
                     isBrowser: isBrowser
                 )
@@ -560,12 +580,12 @@ struct FocusSnapshotResolver {
     /// spread evenly over the characters, and Obsidian's run frames are wider than their ink.
     /// Measured 2026-09-10: once such samples were kept, one of "ely long enough that" read 1% wide
     /// and sized the ghost's face at 16.13 for the host's 16, three device pixels long by a line's end.
-    static func caretMeasuresGlyphs(quality: CaretGeometryQuality, sourceDetail: String?) -> Bool {
+    static func caretMeasuresGlyphs(quality: CaretGeometryQuality, sourceDetail: CaretSourceDetail?) -> Bool {
         switch quality {
         case .exact:
             return true
         case .derived:
-            return AXTextGeometryResolver.CaretRunMappingMode(rawValue: sourceDetail ?? "") == nil
+            return sourceDetail?.isRunProportional != true
         default:
             return false
         }
@@ -608,20 +628,18 @@ struct FocusSnapshotResolver {
     }
 
     /// Resolves candidate elements lazily and stops as soon as the first fully capable editable
-    /// target is found.
+    /// target is found ("first full capability wins").
     ///
-    /// The old eager map built an `AXFocusCandidate` for every nearby Chromium node before asking
-    /// `FocusCapabilityResolver` to pick the first supported one. In large web editors that meant
-    /// reading text/selection/caret data from many wrapper and static-text nodes even after the real
-    /// input target had already been discovered. This preserves the resolver's "first full
-    /// capability wins" policy while avoiding unnecessary synchronous AX IPC.
+    /// Snapshotting a candidate reads its text, selection and caret over synchronous AX IPC, and in
+    /// large web editors most nearby nodes are wrappers and static text, so no candidate is
+    /// snapshotted after the real input target has been found.
     ///
     /// Candidate enumeration is staged the same way: the bounded descendant BFS used for Chromium
     /// wrappers costs hundreds of additional AX round trips per pass, and a shallow candidate
     /// (focused node, ancestors, their children) wins in the common case — including Chromium
     /// hosts that focus the editable directly — so the BFS runs only when no shallow candidate
-    /// resolves with full capabilities. Evaluation order is unchanged: shallow candidates always
-    /// preceded BFS appends, so any shallow winner made the BFS results unreachable anyway.
+    /// resolves with full capabilities. Staging cannot change the winner: every shallow candidate
+    /// is evaluated before any descendant one.
     private func resolveCandidate(
         around focusedReading: FocusedElementReading,
         bundleIdentifier: String,
@@ -641,12 +659,7 @@ struct FocusSnapshotResolver {
                 let evaluation = FocusCapabilityResolver.evaluate(candidate.resolverCandidate)
 
                 if evaluation.hasFullCapabilities {
-                    return FocusCandidateResolution(
-                        resolvedCandidate: candidate,
-                        resolution: FocusCapabilityResolution(
-                            selectedEvaluation: evaluation
-                        )
-                    )
+                    return .resolved(candidate)
                 }
 
                 // The focused element itself falling short is the one verdict worth a line: it is
@@ -682,9 +695,6 @@ struct FocusSnapshotResolver {
         if deepDescendants {
             var deepCandidates: [AXUIElement] = []
             appendEditableDescendants(of: [focusedReading.element] + shallow.ancestors) { element in
-                guard let element else {
-                    return
-                }
                 guard seen.insert(AXHelper.elementIdentity(for: element)).inserted else {
                     return
                 }
@@ -695,12 +705,7 @@ struct FocusSnapshotResolver {
             }
         }
 
-        return FocusCandidateResolution(
-            resolvedCandidate: nil,
-            resolution: FocusCapabilityResolution(
-                selectedEvaluation: bestPartial
-            )
-        )
+        return .unresolved(bestPartial: bestPartial)
     }
 
     /// Returns a caret-adjacent text window and rewrites `selection` into that window's coordinate
@@ -711,13 +716,9 @@ struct FocusSnapshotResolver {
             return (text, NSRange(location: 0, length: 0))
         }
 
-        let safeLocation = min(max(selection.location, 0), nsText.length)
-        let requestedEnd = selection.location > Int.max - selection.length
-            ? Int.max
-            : selection.location + selection.length
-        let safeEnd = min(max(requestedEnd, safeLocation), nsText.length)
-        let beforeStart = max(0, safeLocation - Self.focusedTextContextWindowUTF16)
-        let afterEnd = min(nsText.length, safeEnd + Self.focusedTextContextWindowUTF16)
+        let (safeLocation, safeEnd) = Self.clampedSelectionBounds(selection, length: nsText.length)
+        let beforeStart = max(0, safeLocation - FocusedInputSnapshot.textWindowUTF16)
+        let afterEnd = min(nsText.length, safeEnd + FocusedInputSnapshot.textWindowUTF16)
         let rawWindow = NSRange(location: beforeStart, length: afterEnd - beforeStart)
         let composedWindow = nsText.rangeOfComposedCharacterSequences(for: rawWindow)
         let windowText = nsText.substring(with: composedWindow)
@@ -732,6 +733,17 @@ struct FocusSnapshotResolver {
             windowText,
             NSRange(location: adjustedLocation, length: adjustedLength)
         )
+    }
+
+    /// A selection's start and end clamped into a text of `length` UTF-16 units. Hosts answer
+    /// selections that run past the text they vend, and a location plus length near `Int.max` would
+    /// trap on overflow, so the end saturates before it is clamped.
+    nonisolated static func clampedSelectionBounds(_ selection: NSRange, length: Int) -> (location: Int, end: Int) {
+        let location = min(max(selection.location, 0), length)
+        let requestedEnd = selection.location > Int.max - selection.length
+            ? Int.max
+            : selection.location + selection.length
+        return (location, min(max(requestedEnd, location), length))
     }
 
     /// Enumerates the cheap nearby candidates: the focused node, up to two ancestors, and their
@@ -791,7 +803,7 @@ struct FocusSnapshotResolver {
     /// to `maxVisits` nodes / `maxDepth` deep but appends at most `maxAppended` likely-editable
     /// nodes, keeping the downstream snapshotting cost roughly constant.
     private func appendEditableDescendants(
-        of roots: [AXUIElement], append: (AXUIElement?) -> Void
+        of roots: [AXUIElement], append: (AXUIElement) -> Void
     ) {
         let maxDepth = 6
         let maxVisits = 200
@@ -833,15 +845,11 @@ struct FocusSnapshotResolver {
             return false
         }
         let attributes = attributeNameCache.names(for: element).attributes
-        if attributes.contains("AXSelectedTextMarkerRange")
+        if attributes.contains(AXHelper.selectedTextMarkerRangeAttribute as String)
             || attributes.contains(kAXSelectedTextRangeAttribute as String) {
             return true
         }
-        if attributes.contains("AXEditable"),
-            AXHelper.boolValue(for: "AXEditable" as CFString, on: element) == true {
-            return true
-        }
-        return false
+        return AXHelper.explicitEditableFlag(on: element, attributes: attributes) == true
     }
 
     /// Runs deep geometry search from the resolved editable candidate first, then falls back to
@@ -992,10 +1000,7 @@ struct FocusSnapshotResolver {
         let names = attributeNameCache.names(for: element)
         let supportedAttributes = names.attributes
         let supportedParameterizedAttributes = names.parameterized
-        let explicitEditableFlag =
-            supportedAttributes.contains("AXEditable")
-            ? AXHelper.boolValue(for: "AXEditable" as CFString, on: element)
-            : nil
+        let explicitEditableFlag = AXHelper.explicitEditableFlag(on: element, attributes: supportedAttributes)
         let editableHintScore = AXHelper.editabilityHintScore(
             role: role,
             explicitEditableFlag: explicitEditableFlag
@@ -1003,10 +1008,7 @@ struct FocusSnapshotResolver {
         let hasStrongEditabilitySignal = AXHelper.hasStrongEditabilitySignal(
             role: role,
             explicitEditableFlag: explicitEditableFlag,
-            // Probe only web areas missing AXEditable; ordinary fields keep their cheap path.
-            // This admits Mail's writable composer without treating every HTML page as editable.
-            isValueSettable: role == "AXWebArea" && explicitEditableFlag == nil
-                && AXHelper.isValueSettable(on: element)
+            isValueSettable: AXHelper.isValueSettable(on: element)
         ) || WebContentFieldDetector.isEditableWebArea(
             role: role,
             isFocusedElement: CFEqual(element, focusedReading.element),
@@ -1031,7 +1033,7 @@ struct FocusSnapshotResolver {
                 parameterizedAttributes: supportedParameterizedAttributes,
                 // Mail rewrites trailing spaces as NBSP in its WebKit AX text. Give every
                 // downstream session comparison the same representation as keyboard events.
-                normalizeNonBreakingSpaces: bundleIdentifier == "com.apple.mail"
+                normalizeNonBreakingSpaces: bundleIdentifier == MailHeaderFieldDetector.mailBundleIdentifier
             )
             : nil
 
@@ -1057,7 +1059,7 @@ struct FocusSnapshotResolver {
         // and `textValue` stay consistent; otherwise use a bounded native text window when the host
         // supports `AXStringForRange`, falling back to the full value for older/native controls.
         let textSelection = (markerSelection.map {
-            AXTextSelection(text: $0.text, selection: $0.selection)
+            AXTextSelection(text: $0.text, selection: $0.selection, trailingTextUnavailable: $0.trailingTextUnavailable)
         } ?? nativeTextSelection).map {
             restoringBlockBreaks(
                 in: $0,
@@ -1101,9 +1103,7 @@ struct FocusSnapshotResolver {
             }
 
             // Enforce a minimum width to ensure we get a decent horizontal slice.
-            if finalWidth < 500 {
-                finalWidth = max(finalWidth, 500)
-            }
+            finalWidth = max(finalWidth, 500)
 
             inputFrameRect = CGRect(
                 x: finalX,
@@ -1171,27 +1171,33 @@ struct FocusSnapshotResolver {
         let vendsDOMAttributes = WebContentFieldDetector.vendsDOMAttributes(supportedAttributes)
         let elementIdentifier = AXHelper.elementIdentifier(
             for: element, bundleIdentifier: bundleIdentifier)
-        // Secure-ness is invariant for an element's lifetime, and the three marker probes behind
-        // it (role description, title, description) are separate AX round trips otherwise paid on
-        // every poll tick. Session scoping keeps recycled element identities from ever serving a
-        // stale verdict to a different field.
-        let isSecure = secureFieldVerdictCache.value(
-            forKey: elementIdentifier,
-            focusChangeSequence: focusChangeSequence
-        ) {
-            isSecureElement(element: element, role: role, subrole: subrole)
+        // Secure-ness is NOT invariant for an element's lifetime: a page can switch the same input
+        // between type=text and type=password (a show-password toggle, a sign-in step that reuses
+        // the box) and AX keeps the element. The role pair was read for this poll anyway, so it is
+        // judged on every poll at no extra cost. Only the label probes (role description, title,
+        // description: three AX round trips) are cached for the focus session. A field seen secure
+        // once stays secure for the session: revealing a password does not make it less secret, and
+        // the reveal must not let the next poll record or complete it. Session scoping keeps
+        // recycled element identities from ever serving a verdict to a different field.
+        let isSecure: Bool
+        if SecureFieldDetector.isSecureRole(role: role, subrole: subrole) {
+            secureFieldVerdictCache.store(true, forKey: elementIdentifier, focusChangeSequence: focusChangeSequence)
+            isSecure = true
+        } else {
+            isSecure = secureFieldVerdictCache.value(
+                forKey: elementIdentifier,
+                focusChangeSequence: focusChangeSequence
+            ) {
+                hasSecureLabel(element: element)
+            }
         }
         let resolverCandidate = FocusCapabilityCandidate(
-            elementIdentifier: elementIdentifier,
-            role: role,
-            subrole: subrole,
             editableHintScore: editableHintScore,
             hasStrongEditabilitySignal: hasStrongEditabilitySignal,
             isKnownReadOnlyRole: isKnownReadOnlyRole,
             hasTextValue: textValue != nil,
             hasSelectionRange: selection != nil,
-            hasCaretBounds: caretRect != nil,
-            isSecure: isSecure
+            hasCaretBounds: caretRect != nil
         )
 
         return AXFocusCandidate(
@@ -1200,6 +1206,7 @@ struct FocusSnapshotResolver {
             role: role,
             subrole: subrole,
             textValue: textValue,
+            trailingTextUnavailable: textSelection?.trailingTextUnavailable ?? false,
             selection: selection,
             caretRect: caretRect,
             caretQuality: caretQuality,
@@ -1236,7 +1243,9 @@ struct FocusSnapshotResolver {
             markedRange: windowMarkedRange
         )
         guard stripped != window.text else { return window }
-        return AXTextSelection(text: stripped, selection: window.selection)
+        return AXTextSelection(
+            text: stripped, selection: window.selection, trailingTextUnavailable: window.trailingTextUnavailable
+        )
     }
 
     /// One candidate's already-fetched state that the line-margin lookup needs, bundled so the
@@ -1351,7 +1360,7 @@ struct FocusSnapshotResolver {
     ///
     /// The hard case is a paragraph that starts before the window. Its real start is unknowable here,
     /// and the window's own origin is not a usable stand-in: `nativeTextWindow` keeps
-    /// `focusedTextContextWindowUTF16` units before the caret, so the origin advances with every
+    /// `FocusedInputSnapshot.textWindowUTF16` units before the caret, so the origin advances with every
     /// character typed, and a key built from it would miss the cache on every keystroke — putting
     /// three blocking AX calls back on the typing path. Instead the origin is bucketed by that same
     /// window size, so the key changes at most once per window's worth of typing. Buckets cannot merge
@@ -1391,7 +1400,7 @@ struct FocusSnapshotResolver {
             startOffset = 0
         } else {
             return LineEdgeParagraph(
-                key: "u\(windowDocumentOrigin / focusedTextContextWindowUTF16)",
+                key: "u\(windowDocumentOrigin / FocusedInputSnapshot.textWindowUTF16)",
                 startOffset: nil
             )
         }
@@ -1439,7 +1448,7 @@ struct FocusSnapshotResolver {
     /// Reads the smallest native text window the host can provide around the current selection.
     ///
     /// `AXStringForRange` is the important fast path for large Chrome and WebKit fields: instead of
-    /// pulling the whole `AXValue`, we ask for at most `focusedTextContextWindowUTF16` units before
+    /// pulling the whole `AXValue`, we ask for at most `FocusedInputSnapshot.textWindowUTF16` units before
     /// and after the caret. Apps that do not expose the parameterized string API still fall back to
     /// `AXValue`, preserving compatibility.
     private func nativeTextWindow(
@@ -1469,58 +1478,65 @@ struct FocusSnapshotResolver {
             return fullTextSelection()
         }
 
-        let documentLength = rawDocumentLength
-        let safeLocation = min(max(selection.location, 0), documentLength)
-        let requestedEnd = selection.location > Int.max - selection.length
-            ? Int.max
-            : selection.location + selection.length
-        let safeEnd = min(max(requestedEnd, safeLocation), documentLength)
+        return Self.windowedTextSelection(
+            selection: selection,
+            documentLength: rawDocumentLength,
+            contextWindow: FocusedInputSnapshot.textWindowUTF16,
+            readRange: { range in
+                AXHelper.parameterizedStringValue(
+                    for: kAXStringForRangeParameterizedAttribute as CFString,
+                    range: range,
+                    on: element
+                )
+            }
+        ) ?? fullTextSelection()
+    }
 
-        let beforeLength = min(safeLocation, Self.focusedTextContextWindowUTF16)
+    /// The caret-windowed text assembled from `readRange` (the host's `AXStringForRange`), or `nil`
+    /// when the host could not read the text before the caret or the selection, which sends the
+    /// caller to the full `AXValue`.
+    ///
+    /// A zero-length range is the empty string by definition, so it is never asked of the host:
+    /// Catalyst text views (WhatsApp's composer) answer an empty range, and an empty field's
+    /// `AXValue`, with `kAXErrorNoValue` rather than `""`, which would leave an empty field with
+    /// no text at all and so unsupported, with no ghost and no field icon until the first keystroke.
+    static func windowedTextSelection(
+        selection: NSRange,
+        documentLength: Int,
+        contextWindow: Int,
+        readRange: (NSRange) -> String?
+    ) -> AXTextSelection? {
+        func read(_ range: NSRange) -> String? {
+            range.length == 0 ? "" : readRange(range)
+        }
+
+        let (safeLocation, safeEnd) = clampedSelectionBounds(selection, length: documentLength)
+
+        let beforeLength = min(safeLocation, contextWindow)
         let beforeStart = safeLocation - beforeLength
         let afterStart = safeEnd
-        let afterLength = min(max(documentLength - afterStart, 0), Self.focusedTextContextWindowUTF16)
+        let afterLength = min(max(documentLength - afterStart, 0), contextWindow)
 
-        guard let beforeText = AXHelper.parameterizedStringValue(
-            for: kAXStringForRangeParameterizedAttribute as CFString,
-            range: NSRange(location: beforeStart, length: beforeLength),
-            on: element
-        ) else {
-            return fullTextSelection()
+        guard let beforeText = read(NSRange(location: beforeStart, length: beforeLength)),
+              let selectedText = read(NSRange(location: safeLocation, length: safeEnd - safeLocation))
+        else {
+            return nil
         }
+        // A failed trailing read keeps the window rather than falling back to `AXValue`. Chromium
+        // fails it in every multi-block contenteditable (the window is sized from the value's length,
+        // past the range text's end), and the value paired with this range-space caret would put the
+        // caret before the wrong character. `restoringBlockBreaks` fills that text in from the value
+        // where the two align; elsewhere the snapshot says the text after the caret is unknown.
+        let trailingText = read(NSRange(location: afterStart, length: afterLength))
 
-        let selectedText: String
-        if safeEnd > safeLocation {
-            guard let nativeSelectedText = AXHelper.parameterizedStringValue(
-                for: kAXStringForRangeParameterizedAttribute as CFString,
-                range: NSRange(location: safeLocation, length: safeEnd - safeLocation),
-                on: element
-            ) else {
-                return fullTextSelection()
-            }
-            selectedText = nativeSelectedText
-        } else {
-            selectedText = ""
-        }
-
-        let trailingText: String
-        if afterLength > 0 {
-            trailingText = AXHelper.parameterizedStringValue(
-                for: kAXStringForRangeParameterizedAttribute as CFString,
-                range: NSRange(location: afterStart, length: afterLength),
-                on: element
-            ) ?? ""
-        } else {
-            trailingText = ""
-        }
-
-        let text = beforeText + selectedText + trailingText
+        let text = beforeText + selectedText + (trailingText ?? "")
         return AXTextSelection(
             text: text,
             selection: NSRange(
                 location: (beforeText as NSString).length,
                 length: (selectedText as NSString).length
-            )
+            ),
+            trailingTextUnavailable: trailingText == nil
         )
     }
 
@@ -1542,7 +1558,7 @@ struct FocusSnapshotResolver {
         let text = selection.text as NSString
         guard role != kAXTextFieldRole as String,
               AXHelper.readsTextMarkers(parameterizedAttributes: supportedParameterizedAttributes),
-              selection.selection.location < min(Self.focusedTextContextWindowUTF16, MarkerSelectionSynthesizer.defaultWindow),
+              selection.selection.location < min(FocusedInputSnapshot.textWindowUTF16, MarkerSelectionSynthesizer.defaultWindow),
               NSMaxRange(selection.selection) <= text.length
         else {
             return selection
@@ -1649,14 +1665,13 @@ struct FocusSnapshotResolver {
         )
     }
 
-    /// Detects secure inputs so Cotabby can intentionally refuse to operate in sensitive fields.
-    private func isSecureElement(element: AXUIElement, role: String, subrole: String?) -> Bool {
+    /// The label half of the secure verdict (the role half is judged per poll by the caller), so
+    /// Cotabby can intentionally refuse to operate in sensitive fields.
+    private func hasSecureLabel(element: AXUIElement) -> Bool {
         // Read the role description too: a native NSSecureTextField announces its sensitivity there
         // ("secure text field") rather than through AXDescription, so the previous role/desc/title-only
         // check missed it. SecureFieldDetector owns the (pure, testable) marker policy.
-        SecureFieldDetector.isSecure(
-            role: role,
-            subrole: subrole,
+        SecureFieldDetector.hasSecureLabel(
             roleDescription: AXHelper.stringValue(for: kAXRoleDescriptionAttribute as CFString, on: element),
             title: AXHelper.stringValue(for: kAXTitleAttribute as CFString, on: element),
             descriptionLabel: AXHelper.stringValue(for: kAXDescriptionAttribute as CFString, on: element)
@@ -1664,25 +1679,25 @@ struct FocusSnapshotResolver {
     }
 
     /// What a single-line field says about itself (title, description, placeholder, DOM id), read
-    /// through `credentialLabelCache`: once per focus session, refreshed after
-    /// `credentialLabelRefreshInterval`.
+    /// through `fieldLabelCache`: once per focus session, refreshed after
+    /// `fieldLabelRefreshInterval`.
     ///
     /// An all-empty reading from web content is returned but not cached: a web field can be read
     /// before the page has filled in its name, and caching that would leave a real sign-in box
     /// unrecognized until the next refresh. Such a field keeps paying the reads until it answers.
     /// A native field's attributes are there as soon as it is, so its empty reading is kept.
-    private func credentialLabelReading(
+    private func fieldLabelReading(
         for candidate: AXFocusCandidate,
         focusChangeSequence: UInt64
-    ) -> CredentialFieldLabelReading {
+    ) -> FieldLabelReading {
         let now = uptime()
-        if let cached = credentialLabelCache.cachedValue(
+        if let cached = fieldLabelCache.cachedValue(
             forKey: candidate.elementIdentifier, focusChangeSequence: focusChangeSequence
-        ), now - cached.readAt < Self.credentialLabelRefreshInterval {
+        ), now - cached.readAt < Self.fieldLabelRefreshInterval {
             return cached
         }
 
-        let reading = CredentialFieldLabelReading(
+        let reading = FieldLabelReading(
             readAt: now,
             labels: [
                 AXHelper.stringValue(for: kAXTitleAttribute as CFString, on: candidate.element),
@@ -1695,7 +1710,7 @@ struct FocusSnapshotResolver {
                 : nil
         )
         if !reading.isEmpty || !candidate.vendsDOMAttributes {
-            credentialLabelCache.store(
+            fieldLabelCache.store(
                 reading, forKey: candidate.elementIdentifier, focusChangeSequence: focusChangeSequence
             )
         }
@@ -1703,8 +1718,9 @@ struct FocusSnapshotResolver {
     }
 }
 
-/// The attributes `CredentialFieldDetector` judges a field by, cached per focus session.
-private struct CredentialFieldLabelReading {
+/// The attributes `CredentialFieldDetector` and `SearchFieldDetector` judge a field by, cached per
+/// focus session.
+private struct FieldLabelReading {
     /// `uptime()` when the attributes were read, so the reading can be refreshed.
     let readAt: TimeInterval
     let labels: [String?]
@@ -1716,9 +1732,12 @@ private struct CredentialFieldLabelReading {
     }
 }
 
-private struct FocusCandidateResolution {
-    let resolvedCandidate: AXFocusCandidate?
-    let resolution: FocusCapabilityResolution
+/// The outcome of the candidate search around the focused element.
+private enum FocusCandidateResolution {
+    /// The first candidate exposing every required capability.
+    case resolved(AXFocusCandidate)
+    /// No candidate qualified. The closest one's gaps explain why; nil when nothing was evaluated.
+    case unresolved(bestPartial: FocusCapabilityCandidateEvaluation?)
 }
 
 /// The focused element together with its already-read role pair, so candidate snapshotting can
@@ -1729,9 +1748,12 @@ private struct FocusedElementReading {
     let subrole: String?
 }
 
-private struct AXTextSelection {
+struct AXTextSelection {
     let text: String
     let selection: NSRange
+    /// See `FocusedInputSnapshot.trailingTextUnavailable`. A selection rebuilt from the field's
+    /// value (`restoringBlockBreaks`) has its trailing text again and drops the flag.
+    var trailingTextUnavailable = false
 }
 
 /// AX data read from one candidate element near the current focus.
@@ -1742,12 +1764,14 @@ private struct AXFocusCandidate {
     let role: String
     let subrole: String?
     let textValue: String?
+    /// See `FocusedInputSnapshot.trailingTextUnavailable`.
+    let trailingTextUnavailable: Bool
     let selection: NSRange?
     let caretRect: CGRect?
     let caretQuality: CaretGeometryQuality?
     let observedCharWidth: CGFloat?
     let observedContentEdges: ObservedContentEdges?
-    let caretSourceDetail: String?
+    let caretSourceDetail: CaretSourceDetail?
     let caretAllowsDeepSearch: Bool
     let inputFrameRect: CGRect?
     /// The element's own `AXFrame` before any widening (see `FocusedInputSnapshot.elementFrameRect`).

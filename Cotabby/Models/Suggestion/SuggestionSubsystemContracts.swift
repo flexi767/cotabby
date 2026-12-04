@@ -16,9 +16,9 @@ import Foundation
 /// runtime behavior now.
 @MainActor
 protocol SuggestionPermissionProviding: AnyObject {
-    var inputMonitoringGranted: Bool { get }
+    var accessibilityGranted: Bool { get }
     var screenRecordingGranted: Bool { get }
-    var inputMonitoringGrantedPublisher: AnyPublisher<Bool, Never> { get }
+    var accessibilityGrantedPublisher: AnyPublisher<Bool, Never> { get }
     var screenRecordingGrantedPublisher: AnyPublisher<Bool, Never> { get }
 }
 
@@ -100,21 +100,22 @@ protocol SuggestionInputMonitoring: AnyObject {
     func setAcceptInterceptionActive(_ active: Bool)
 }
 
-/// The emoji picker's slice of the input monitor. Kept separate from `SuggestionInputMonitoring` so
-/// the suggestion coordinator stays unaware of emoji concerns and vice versa, even though one
-/// `InputMonitor` satisfies both.
+/// The inline-command features' (emoji picker and macro preview) slice of the input monitor. Kept
+/// separate from `SuggestionInputMonitoring` so the suggestion coordinator stays unaware of inline
+/// command concerns and vice versa, even though one `InputMonitor` satisfies both.
 @MainActor
-protocol EmojiInputIntercepting: AnyObject {
-    /// Per-key consume decision consulted by the active tap while an emoji capture is open. The
-    /// controller computes the decision during the observer pass and this closure returns it.
-    var emojiCaptureKeyDecider: (@MainActor (InputMonitorKeyEvent) -> InputMonitorAcceptTapDecision)? { get set }
+protocol InlineCommandInputIntercepting: AnyObject {
+    /// Per-key consume decision consulted by the active tap while an inline capture is open. The
+    /// owning controller computes the decision during the observer pass and this closure returns
+    /// it. A single slot: `InlineCommandCoordinator` installs it and routes between features.
+    var inlineCommandKeyDecider: (@MainActor (InputMonitorKeyEvent) -> InputMonitorAcceptTapDecision)? { get set }
 
-    /// Keeps the active tap installed for the emoji-capture reason (parallel to the suggestion
+    /// Keeps the active tap installed while an inline capture is open (parallel to the suggestion
     /// overlay's `setAcceptInterceptionActive`).
     func setCaptureInterceptionActive(_ active: Bool)
 
-    /// True when the key matches the user's configured word-accept binding. The emoji picker commits
-    /// on this key so its commit stays consistent with accepting a suggestion word.
+    /// True when the key matches the user's configured word-accept binding. Inline captures commit
+    /// on this key so their commit stays consistent with accepting a suggestion word.
     func isWordAcceptKey(_ keyEvent: InputMonitorKeyEvent) -> Bool
 }
 
@@ -165,25 +166,20 @@ extension SuggestionGenerating {
     }
 }
 
-/// Behavior-shaped view of the llama runtime that `LlamaSuggestionEngine` depends on: run one
-/// generation and drop the native KV cache. Extracted so the engine's failure handling — in
-/// particular the invariant that a *cancelled* generation must NOT reset the cache (resetting it on
-/// every superseded keystroke was the base-model input-lag regression) — can be unit-tested against
-/// a fake runtime instead of loading a real model. `LlamaRuntimeManager` is the production conformer.
+/// Behavior-shaped view of the llama runtime that `LlamaSuggestionEngine` depends on: generate,
+/// prefill, and drop the native KV cache. Extracted so the engine's failure handling — in
+/// particular the invariant that a *cancelled* generation must NOT reset the cache, because
+/// resetting it on every superseded keystroke forces each keystroke to re-decode the whole prompt —
+/// can be unit-tested against a fake runtime instead of loading a real model.
+/// `LlamaRuntimeManager` is the production conformer.
 @MainActor
 protocol LlamaRuntimeGenerating: AnyObject {
+    /// `onPartialRawText`, when non-nil, receives the cumulative raw completion after each sampled
+    /// token, called from the decode thread (hence `@Sendable`); callers own hopping to their actor.
+    /// The returned output's text is still the authoritative final completion, and its confidence
+    /// fields describe the whole generation (partials are pre-gate by nature).
     func generate(
         prompt: String,
-        cachedPrefixBytes: Int?,
-        options: LlamaGenerationOptions
-    ) async throws -> LlamaGenerationOutput
-    /// Streaming variant: `onPartialRawText` receives the cumulative raw completion after each
-    /// sampled token, called from the decode thread (hence `@Sendable`); callers own hopping to
-    /// their actor. The returned output's text is still the authoritative final completion, and
-    /// its confidence fields describe the whole generation (partials are pre-gate by nature).
-    func generate(
-        prompt: String,
-        cachedPrefixBytes: Int?,
         options: LlamaGenerationOptions,
         onPartialRawText: (@Sendable (String) -> Void)?
     ) async throws -> LlamaGenerationOutput
@@ -191,25 +187,7 @@ protocol LlamaRuntimeGenerating: AnyObject {
     /// Decodes `prompt` into the native prompt cache without sampling any tokens, so the next
     /// `generate` whose prompt extends this one only decodes the typed delta. Best-effort warmup:
     /// callers treat failures as "no cache primed", never as a user-facing error.
-    func prefill(prompt: String, cachedPrefixBytes: Int?, options: LlamaGenerationOptions) async throws
-}
-
-extension LlamaRuntimeGenerating {
-    /// Default no-op so test fakes that only exercise the generate/cancel contract keep compiling;
-    /// the production manager overrides this with a real prompt prefill.
-    func prefill(prompt: String, cachedPrefixBytes: Int?, options: LlamaGenerationOptions) async throws {}
-}
-
-extension LlamaRuntimeGenerating {
-    /// Default for fakes that only exercise the single-shot contract: ignore the partial hook.
-    func generate(
-        prompt: String,
-        cachedPrefixBytes: Int?,
-        options: LlamaGenerationOptions,
-        onPartialRawText: (@Sendable (String) -> Void)?
-    ) async throws -> LlamaGenerationOutput {
-        try await generate(prompt: prompt, cachedPrefixBytes: cachedPrefixBytes, options: options)
-    }
+    func prefill(prompt: String, options: LlamaGenerationOptions) async throws
 }
 
 @MainActor
@@ -249,10 +227,10 @@ protocol SuggestionInserting: AnyObject {
     func replace(deletingUTF16Count: Int, with text: String) -> Bool
 }
 
-/// The emoji picker's slice of the inserter: replace a run of already-typed characters (the literal
-/// `:query`) with the chosen glyph in one suppressed synthetic burst.
+/// The inline-command features' slice of the inserter: replace a run of already-typed characters
+/// (the literal `:query` or `/query`) with the chosen text in one suppressed synthetic burst.
 @MainActor
-protocol EmojiTextInserting: AnyObject {
+protocol InlineCommandTextInserting: AnyObject {
     func replace(deletingUTF16Count: Int, with text: String) -> Bool
 }
 
@@ -318,7 +296,7 @@ protocol VisualContextCoordinating: AnyObject {
     var refreshContextProvider: (() -> FocusedInputSnapshot?)? { get set }
 
     func startSessionIfNeeded(for snapshotContext: FocusedInputSnapshot, configuration: VisualContextConfiguration)
-    func cancel(resetState: Bool)
+    func cancel()
     func excerpt(for context: FocusedInputContext) -> String?
     /// The writer typed or clicked; capture work that paused while they were idle may resume.
     func noteUserActivity()
@@ -326,8 +304,4 @@ protocol VisualContextCoordinating: AnyObject {
 
 extension VisualContextCoordinating {
     func noteUserActivity() {}
-
-    func startSessionIfNeeded(for snapshotContext: FocusedInputSnapshot) {
-        startSessionIfNeeded(for: snapshotContext, configuration: .default)
-    }
 }

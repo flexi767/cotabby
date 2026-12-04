@@ -5,7 +5,7 @@ import Foundation
 /// add as tags. A rule is one clause of the same shape as the prompt's built-in rules (e.g.
 /// "Never use em dashes"), so the renderers can emit each as a single bullet.
 ///
-/// `defaultRules` is the baseline the editor's "Clear" action restores (currently empty — rules are
+/// `defaultRules` is the baseline the editor's Reset button restores (currently empty — rules are
 /// opt-in). `suggestedPalette` is the
 /// broader set surfaced as tappable chips so users are never staring at a blank box. `normalize`
 /// is the single chokepoint that keeps stored rules bounded and de-duplicated regardless of whether
@@ -25,7 +25,7 @@ enum CustomRulesCatalog {
     static let maxRules = 10
     static let maxRuleLength = 60
 
-    /// Nothing ships enabled — rules are opt-in. "Clear" in the editor restores this empty state.
+    /// Nothing ships enabled — rules are opt-in. Reset in the editor restores this empty state.
     static let defaultRules: [String] = []
 
     /// Tappable suggestions shown in the editor. Chosen to span the common axes people care about —
@@ -47,25 +47,8 @@ enum CustomRulesCatalog {
         "Use the Oxford comma"
     ]
 
-    /// Trims, drops empties, truncates over-long rules, de-duplicates case-insensitively (keeping
-    /// the first occurrence and its original casing), and caps the count. The single place all rule
-    /// mutations pass through.
+    /// The single place all rule mutations pass through; see `BoundedTagList.normalize`.
     static func normalize(_ rules: [String]) -> [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-
-        for rule in rules {
-            let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-
-            let bounded = String(trimmed.prefix(maxRuleLength))
-            let key = bounded.lowercased()
-            guard seen.insert(key).inserted else { continue }
-
-            result.append(bounded)
-            if result.count >= maxRules { break }
-        }
-
-        return result
+        BoundedTagList.normalize(rules, maxCount: maxRules, maxLength: maxRuleLength)
     }
 }

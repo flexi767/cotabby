@@ -1,21 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// SwiftUI content hosted by `OverlayController`'s non-activating AppKit panel.
-/// Keeping styling here lets the controller focus on window lifetime, positioning, and state publication.
-
-/// The green used to signal a typo correction. Tuned per color scheme so it stays legible in both
-/// appearances without dropping below a comfortable contrast floor against typical text-field
-/// backgrounds. Shared by the inline ghost and the mirror card so a correction reads identically in
-/// either display mode; the user's custom suggestion color is intentionally bypassed for corrections
-/// because semantic communication beats personalization here.
-enum SuggestionCorrectionStyle {
-    static func color(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(red: 0.45, green: 0.85, blue: 0.45)
-            : Color(red: 0.15, green: 0.60, blue: 0.20)
-    }
-}
+// SwiftUI content hosted by `OverlayController`'s non-activating AppKit panel.
+// Keeping styling here lets the controller focus on window lifetime, positioning, and state publication.
 
 /// Visual hint that teaches the user which key accepts the suggestion. The label tracks the user's
 /// configured accept keybind, so rebinding away from Tab updates the pill instead of lying about it.
@@ -24,15 +11,15 @@ struct GhostKeycap: View {
     let label: String
 
     var textColor: Color {
-        colorScheme == .dark ? Color(white: 0.65) : Color(white: 0.45)
+        GhostTextPalette.automaticTextColor(dark: colorScheme == .dark)
     }
 
     var bgColor: Color {
-        colorScheme == .dark ? Color(white: 0.18) : Color(white: 0.95)
+        GhostTextPalette.keycapBackgroundColor(dark: colorScheme == .dark)
     }
 
     var borderColor: Color {
-        colorScheme == .dark ? Color(white: 0.3) : Color(white: 0.8)
+        GhostTextPalette.keycapBorderColor(dark: colorScheme == .dark)
     }
 
     var body: some View {
@@ -54,13 +41,13 @@ struct GhostKeycap: View {
 }
 
 /// Mirror-mode card. Renders the suggestion inside a Cotabby-owned backdrop anchored below the
-/// focused field. Unlike `GhostSuggestionView`, this view is single-line by design — the whole
-/// reason mirror mode exists is that the host's caret rect is unreliable, so multi-line wrapping
-/// would just compound the positioning uncertainty.
+/// focused field. Unlike the inline ghost (`GhostTextPanelView`), this view is single-line by
+/// design — the whole reason mirror mode exists is that the host's caret rect is unreliable, so
+/// multi-line wrapping would just compound the positioning uncertainty.
 ///
 /// The backdrop and shadow are what make this read as a deliberate UI element instead of a stray
-/// floating text label. We do not try to disguise the card as the host editor; Cotypist's product
-/// language ("preview") is the right framing here.
+/// floating text label. The card does not try to pass as the host editor: it is a preview of the
+/// suggestion, and looks like one.
 struct MirrorOverlayView: View {
     let layout: MirrorOverlayLayout
     let customColor: Color?
@@ -76,7 +63,7 @@ struct MirrorOverlayView: View {
     /// dark-appropriate tone.
     private var ghostColor: Color {
         if isCorrection {
-            return SuggestionCorrectionStyle.color(for: .dark).opacity(opacity)
+            return GhostTextPalette.correctionColor(dark: true).opacity(opacity)
         }
         let baseColor = customColor ?? Color(red: 0.85, green: 0.85, blue: 0.85)
         return baseColor.opacity(opacity)
@@ -95,7 +82,7 @@ struct MirrorOverlayView: View {
     /// a single line and lets tail-truncation treat the whole suggestion as one unit.
     private var styledSuggestion: AttributedString {
         var attributed = AttributedString(layout.suggestionText)
-        attributed.font = .system(size: layout.fontSize)
+        attributed.font = cardFont(weight: layout.isBold ? .bold : .regular)
         attributed.foregroundColor = ghostColor
 
         // A correction replaces the whole word, so the entire run stays green; the next-accept-word
@@ -110,8 +97,15 @@ struct MirrorOverlayView: View {
         let highlightEnd = characters.index(characters.startIndex, offsetBy: prefix.count)
         let highlightRange = characters.startIndex..<highlightEnd
         attributed[highlightRange].foregroundColor = highlightColor
-        attributed[highlightRange].font = .system(size: layout.fontSize, weight: .semibold)
+        attributed[highlightRange].font = cardFont(weight: layout.isBold ? .heavy : .semibold)
         return attributed
+    }
+
+    /// The card's system face at `weight`, slanted when the user chose italic suggestions. A bold
+    /// suggestion keeps its next-accept word a step heavier so the highlight still stands out.
+    private func cardFont(weight: Font.Weight) -> Font {
+        let font = Font.system(size: layout.fontSize, weight: weight)
+        return layout.isItalic ? font.italic() : font
     }
 
     var body: some View {
