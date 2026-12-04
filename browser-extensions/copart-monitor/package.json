@@ -1,0 +1,11 @@
+{
+  "name": "copart-monitor-browser-tests",
+  "private": true,
+  "scripts": {
+    "test": "bun test/browser.mjs",
+    "browser:install": "playwright-core install chromium"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.0"
+  }
+}

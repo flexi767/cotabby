@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
+
+const profile = await mkdtemp(tmpdir() + '/copart-monitor-');
+const extension = fileURLToPath(new URL('../extension', import.meta.url));
+const base = 'https://g2auction.copart.de/g2/';
+let context;
+try {
+  context = await chromium.launchPersistentContext(profile, {
+    channel: 'chromium', headless: true,
+    args: ['--disable-extensions-except=' + extension, '--load-extension=' + extension],
+  });
+  const doc = `<!doctype html><html lang="de"><meta charset="utf-8"><body>
+    <widget><lot-header><section id="lotDesc-COPARTDE01B">
+      <a href="https://copart.de/lot/50740001">2021 Test car</a><div class="reserve">Unter Vorbehalt</div>
+    </section></lot-header>
+    <div id="lot-details-wrapper-COPARTDE01B"><label>Verkauf zzgl. MwSt.</label><div>Ja</div></div>
+    <bidding-dialer-refactor><svg><text>€1.200</text><text>Bieten!</text><text>Tschechie...</text></svg></bidding-dialer-refactor>
+    <bidding-previous-bids><div class="previousBidsDetails">
+      <div class="prevBidStateName">Polen</div><div class="prevBidStateName">€1.100</div>
+    </div></bidding-previous-bids>
+    <form><button type="submit" class="btn-auctions">Bieten</button></form>
+    <div class="megaFutureLotAreaWrapper"><div id="lotDesc-COPARTDE01B">
+      <a href="https://copart.de/lot/50740002">Upcoming car</a></div></div></widget>
+    <script>window.bidEvents=0; document.querySelector('form').addEventListener('submit', event => {
+      event.preventDefault(); window.bidEvents++;
+    });</script></body></html>`;
+  await context.route('https://www.copart.de/auctionDashboard', route =>
+    route.fulfill({ contentType: 'text/html', body: '<iframe width="850" height="530" src="' + base + '"></iframe>' }));
+  await context.route(base, route => route.fulfill({ contentType: 'text/html', body: doc }));
+  let dealerReady = false;
+  const sent = [];
+  await context.route('https://hebrosauto.caria.bg/**', route => {
+    if (route.request().method() === 'POST') sent.push(route.request().postDataJSON());
+    return route.fulfill({
+      status: dealerReady ? 200 : 401, contentType: 'application/json', body: '{"ok":true}',
+    });
+  });
+
+  const page = context.pages()[0];
+  await page.goto('https://www.copart.de/auctionDashboard');
+  const iframe = page.frameLocator('iframe');
+  await iframe.getByRole('button', { name: 'Auktionsmonitor', exact: true }).click();
+  assert.match(await iframe.getByRole('listitem').innerText(), /50740001.*Test car/s);
+  assert.match(await iframe.getByRole('listitem').innerText(), /2 beobachtete Gebote/);
+  const frame = page.frames().find(frame => frame.url() === base);
+  assert(frame);
+  const dealerPage = await context.newPage();
+  await dealerPage.goto('https://hebrosauto.caria.bg/admin/tools/copart-observations');
+  await frame.evaluate(() => {
+    document.querySelector('.reserve').textContent = 'kein Mindestpreis';
+    document.querySelector('svg text').textContent = '€1.300';
+    document.querySelector('svg text:last-child').textContent = 'Deutschland';
+    document.querySelector('.previousBidsDetails').innerHTML =
+      '<div class="prevBidStateName">Tschechien</div><div class="prevBidStateName">€1.200</div>';
+  });
+  await iframe.getByText(/Kein Mindestpreis bei 1.300,00/).waitFor();
+  await frame.evaluate(() => {
+    document.querySelector('svg text:nth-child(2)').textContent = 'Abgegebene';
+    document.querySelector('svg text:last-child').textContent = 'Gebot!';
+  });
+  await frame.waitForTimeout(180);
+  assert.match(await iframe.getByRole('listitem').innerText(), /Live/);
+  assert.equal(await frame.evaluate(() => window.bidEvents), 0);
+  await frame.evaluate(() => { document.querySelector('svg text:last-child').textContent = 'Verkauft';
+    document.querySelector('svg text:nth-child(2)').textContent = ''; });
+  await iframe.getByText(/zzgl\. MwSt\..*Verkauft/).waitFor();
+  const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
+  const stored = await worker.evaluate(async () => Object.values(await chrome.storage.local.get(null))
+    .filter(row => row?.lot === '50740001').sort((a, b) => b.revision - a.revision)[0]);
+  assert.equal(stored.vat, true);
+  assert.equal(stored.outcomeLabel, 'Verkauft');
+  assert.equal(stored.reserveChanges[1].priceCents, 130000);
+  assert.deepEqual(stored.bids.map(bid => [bid.cents, bid.bidder]),
+    [[110000, 'Polen'], [120000, 'Tschechien'], [130000, 'Deutschland']]);
+  assert(stored.lastBidAt > stored.firstBidAt);
+  assert(stored.closedAt >= stored.lastBidAt);
+  assert.equal(await frame.evaluate(() => window.bidEvents), 0);
+  await worker.evaluate(() => flush());
+  assert.match(await iframe.locator('#sync').innerText(), /ausstehend/);
+  dealerReady = true;
+  await worker.evaluate(() => flush());
+  await iframe.getByText('In Caria gespeichert', { exact: true }).waitFor({ timeout: 5000 });
+  assert.deepEqual(sent.at(-1), [stored]);
+  assert.equal(await worker.evaluate(async () =>
+    Object.keys(await chrome.storage.local.get(null)).filter(key => key.startsWith('copart:')).length), 0);
+  console.log('Copart extension browser fixture passed');
+} finally {
+  await context?.close();
+  await rm(profile, { recursive: true, force: true });
+}

@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Copart Auktionsmonitor",
+  "description": "Liest und speichert den Gebotsverlauf der geöffneten Copart-Auktionen.",
+  "version": "1.0.0",
+  "permissions": ["storage", "scripting", "alarms"],
+  "host_permissions": ["https://hebrosauto.caria.bg/*"],
+  "background": {
+    "service_worker": "sync.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://g2auction.copart.de/g2/*"],
+      "all_frames": true,
+      "js": ["capture.js", "dashboard.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
