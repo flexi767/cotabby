@@ -118,6 +118,7 @@ struct SuggestionSettingsStore {
     private static let isGloballyEnabledDefaultsKey = "cotabbyGloballyEnabled"
     private static let pauseStateDefaultsKey = "cotabbySuggestionPauseState"
     private static let disabledAppRulesDefaultsKey = "cotabbyDisabledAppRules"
+    private static let passwordsAppExcludedDefaultsKey = "cotabbyDidExcludePasswordsApp"
     private static let perAppShortcutOverridesDefaultsKey = "cotabbyPerAppShortcutOverrides"
     private static let doubleTapFullAcceptanceDefaultsKey = "cotabbyDoubleTapAcceptsEntireSuggestion"
     private static let tabLeavesSingleLineFieldsDefaultsKey = "cotabbyTabLeavesSingleLineFields"
@@ -224,6 +225,7 @@ struct SuggestionSettingsStore {
         isGloballyEnabledDefaultsKey,
         pauseStateDefaultsKey,
         disabledAppRulesDefaultsKey,
+        passwordsAppExcludedDefaultsKey,
         perAppShortcutOverridesDefaultsKey,
         doubleTapFullAcceptanceDefaultsKey,
         tabLeavesSingleLineFieldsDefaultsKey,
@@ -818,6 +820,14 @@ struct SuggestionSettingsStore {
 
     func saveSuggestInIntegratedTerminals(_ enabled: Bool) {
         userDefaults.set(enabled, forKey: Self.suggestInIntegratedTerminalsDefaultsKey)
+    }
+
+    /// True exactly once per install (and again after a settings reset): the caller then adds the
+    /// default exclusion. Later launches leave the list alone, so removing the rule sticks.
+    func claimPasswordsAppExclusion() -> Bool {
+        guard !userDefaults.bool(forKey: Self.passwordsAppExcludedDefaultsKey) else { return false }
+        userDefaults.set(true, forKey: Self.passwordsAppExcludedDefaultsKey)
+        return true
     }
 
     func saveDisabledAppRules(_ rules: [DisabledApplicationRule]) {

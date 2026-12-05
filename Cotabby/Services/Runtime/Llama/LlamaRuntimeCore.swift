@@ -197,6 +197,8 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
             Array(engine.applyChatTemplate(buffer.baseAddress, Int32(buffer.count)))
         }
         if !bytes.isEmpty {
+            // Lossy on purpose: a template that emits one malformed byte still yields a usable prompt.
+            // swiftlint:disable:next optional_data_string_conversion
             return .success(String(decoding: bytes, as: UTF8.self))
         }
         let format = fallbackChatFormat()
@@ -472,23 +474,10 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
             // semantics make late or reordered deliveries harmless downstream.
             if let partial { onPartialRawText?(partial) }
 
-            // Stop at the first natural sentence boundary, or as soon as the text contains a
-            // chat-template stop marker, instead of running the full token budget. Both are
-            // latency-positive (fewer tokens) and add no per-token vocabulary work: they only
-            // inspect the text already accumulated. The boundary classifier ignores decimals,
-            // abbreviations, and list markers, so it will not truncate "e.g." or "3.14"
-            // mid-thought; the marker stop produces identical visible text because the
-            // normalizer truncates at the first marker anyway.
-            if options.stopsAtSentenceBoundary, let earlyStop = DecodeStopPolicy.verdict(
-                accumulated: generatedText,
-                tokensGenerated: tokensGenerated,
-                minimumTokens: options.sentenceStopMinimumTokens,
-                minimumWords: options.sentenceStopMinimumWords
-            ) {
-                stopReason = earlyStop.rawValue
+            if let reason = Self.finishReason(text: generatedText, tokensGenerated: tokensGenerated, options: options) {
+                stopReason = reason
                 break
             }
-            if tokensGenerated >= options.maxPredictionTokens { break }
         }
 
         CotabbyLogger.runtime.debug(
@@ -505,6 +494,27 @@ nonisolated final class LlamaRuntimeCore: @unchecked Sendable {
         var output = Self.generationOutput(text: generatedText, sumLogprob: sumLogprob, tokensGenerated: tokensGenerated, options: options)
         output.firstToken = firstToken
         return output
+    }
+
+    /// Why decoding should end after the token just appended, or nil to keep sampling.
+    ///
+    /// Stops at the first natural sentence boundary, or as soon as the text contains a
+    /// chat-template stop marker, instead of running the full token budget. Both are
+    /// latency-positive (fewer tokens) and add no per-token vocabulary work: they only
+    /// inspect the text already accumulated. The boundary classifier ignores decimals,
+    /// abbreviations, and list markers, so it will not truncate "e.g." or "3.14"
+    /// mid-thought; the marker stop produces identical visible text because the
+    /// normalizer truncates at the first marker anyway.
+    private static func finishReason(text: String, tokensGenerated: Int, options: LlamaGenerationOptions) -> String? {
+        if options.stopsAtSentenceBoundary, let earlyStop = DecodeStopPolicy.verdict(
+            accumulated: text,
+            tokensGenerated: tokensGenerated,
+            minimumTokens: options.sentenceStopMinimumTokens,
+            minimumWords: options.sentenceStopMinimumWords
+        ) {
+            return earlyStop.rawValue
+        }
+        return tokensGenerated >= options.maxPredictionTokens ? "budget_exhausted" : nil
     }
 
     /// Confidence affects the returned value after decode; it must not change retained KV state.

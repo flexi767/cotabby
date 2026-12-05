@@ -35,6 +35,40 @@ final class LlamaDecodeGateDefaultsTests: XCTestCase {
         XCTAssertEqual(LlamaSuggestionEngine.resolvedConfidenceFloor(defaults), -.infinity)
     }
 
+    func test_newWordRequestsMustClearTheHigherBar() {
+        let afterSpace = request(precedingText: "see you ")
+        let midWord = request(precedingText: "see you tomo")
+
+        XCTAssertEqual(LlamaSuggestionEngine.confidenceFloor(for: afterSpace, defaults: defaults), -0.5)
+        XCTAssertEqual(LlamaSuggestionEngine.confidenceFloor(for: midWord, defaults: defaults), -.infinity)
+        XCTAssertTrue(LlamaSuggestionEngine.withholdsPartials(for: afterSpace, defaults: defaults))
+        XCTAssertFalse(LlamaSuggestionEngine.withholdsPartials(for: midWord, defaults: defaults))
+    }
+
+    func test_newWordBarNeverLowersTheGeneralOne_andCanBeSwitchedOff() {
+        let afterSpace = request(precedingText: "see you ")
+        defaults.set(-0.2, forKey: LlamaSuggestionEngine.confidenceFloorOverrideKey)
+        XCTAssertEqual(LlamaSuggestionEngine.confidenceFloor(for: afterSpace, defaults: defaults), -0.2)
+        XCTAssertFalse(LlamaSuggestionEngine.withholdsPartials(for: afterSpace, defaults: defaults))
+
+        defaults.set(-1.0, forKey: LlamaSuggestionEngine.confidenceFloorOverrideKey)
+        defaults.set(-100.0, forKey: LlamaSuggestionEngine.newWordConfidenceFloorKey)
+        XCTAssertEqual(LlamaSuggestionEngine.confidenceFloor(for: afterSpace, defaults: defaults), -1.0)
+        XCTAssertFalse(LlamaSuggestionEngine.withholdsPartials(for: afterSpace, defaults: defaults))
+    }
+
+    func test_waitingAcceptKeyIgnoresBothBars() {
+        var insisting = request(precedingText: "see you ")
+        insisting.insists = true
+
+        XCTAssertEqual(LlamaSuggestionEngine.confidenceFloor(for: insisting, defaults: defaults), -.infinity)
+        XCTAssertFalse(LlamaSuggestionEngine.withholdsPartials(for: insisting, defaults: defaults))
+    }
+
+    private func request(precedingText: String) -> SuggestionRequest {
+        CotabbyTestFixtures.suggestionRequest(prefixText: precedingText)
+    }
+
     func test_argmaxStop_onByDefault_andDisableToggleWorks() {
         XCTAssertTrue(LlamaSuggestionEngine.resolvedStopAtArgmaxEOG(defaults))
 

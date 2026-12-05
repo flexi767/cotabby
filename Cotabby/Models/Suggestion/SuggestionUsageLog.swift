@@ -174,7 +174,7 @@ final class SuggestionUsageLog: ObservableObject {
         shownText: String?,
         suppressionReason: String?,
         rawText: String,
-        isRetry: Bool,
+        isRetry: Bool = false,
         latency: TimeInterval,
         averageLogprob: Double? = nil,
         source: String? = nil,
@@ -267,7 +267,7 @@ final class SuggestionUsageLog: ObservableObject {
         writeQueue.async {
             let manager = FileManager.default
             try? manager.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if let size = (try? manager.attributesOfItem(atPath: fileURL.path)[.size] as? Int) ?? nil,
+            if let size = try? manager.attributesOfItem(atPath: fileURL.path)[.size] as? Int,
                size > Self.rotationBytes {
                 try? manager.removeItem(at: previousURL)
                 try? manager.moveItem(at: fileURL, to: previousURL)

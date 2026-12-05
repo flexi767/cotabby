@@ -82,11 +82,15 @@ struct PersonalWordModel: Codable, Equatable, Sendable {
 
     // MARK: - Prediction
 
-    /// The continuation to show at the end of `precedingText`, or nil when this writer's history has
-    /// no clear answer. Mid-word it finishes the word (and may continue); after a space it offers the
-    /// next word(s). At most `maximumWords` words, each one as confident as the first.
-    func prediction(precedingText: String, maximumWords: Int) -> String? {
-        guard maximumWords > 0, !words.isEmpty else { return nil }
+    private struct Caret {
+        /// The unfinished word at the caret; empty right after whitespace.
+        let partial: String
+        /// Up to two plain words before it, oldest first.
+        let context: [String]
+    }
+
+    /// Where the caret stands, or nil when the writer's history cannot predict from there.
+    private static func caret(in precedingText: String) -> Caret? {
         let sentence = PhraseFastPath.currentSentence(in: precedingText)
         let tokens = sentence.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !tokens.isEmpty else { return nil }
@@ -97,15 +101,27 @@ struct PersonalWordModel: Codable, Equatable, Sendable {
         let caretInWord = lastCharacter.isLetter || CaretWordContext.isConnector(lastCharacter)
         guard caretInWord || lastCharacter.isWhitespace else { return nil }
         let partial = caretInWord ? tokens.last ?? "" : ""
-        if caretInWord, Self.wordKey(partial) == nil { return nil }
+        if caretInWord, wordKey(partial) == nil { return nil }
         // The context is the CONTIGUOUS run of plain words right before the caret word: a number or
         // code in between ends it, so "send 3 files" never reads as "send files".
         var context: [String] = []
         for token in (caretInWord ? Array(tokens.dropLast()) : tokens).suffix(2).reversed() {
-            guard let key = Self.wordKey(token) else { break }
+            guard let key = wordKey(token) else { break }
             context.insert(key, at: 0)
         }
         if !caretInWord, context.isEmpty { return nil }
+        return Caret(partial: partial, context: context)
+    }
+
+    /// The continuation to show at the end of `precedingText`, or nil when this writer's history has
+    /// no clear answer. Mid-word it finishes the word (and may continue); after a space it offers the
+    /// next word(s). At most `maximumWords` words, each one as confident as the first.
+    func prediction(precedingText: String, maximumWords: Int) -> String? {
+        guard maximumWords > 0, !words.isEmpty else { return nil }
+        guard let caret = Self.caret(in: precedingText) else { return nil }
+        let partial = caret.partial
+        let caretInWord = !partial.isEmpty
+        var context = caret.context
 
         var output: [String] = []
         var prefix = partial.lowercased()

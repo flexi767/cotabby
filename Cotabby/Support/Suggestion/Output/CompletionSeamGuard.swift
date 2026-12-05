@@ -138,16 +138,8 @@ nonisolated enum CompletionSeamGuard {
                                                       isFinal: isFinal, spellingAssessment: spellingAssessment) {
             return joined
         }
-        // A generated boundary cannot silently abandon a fragment. Repeating that fragment as
-        // the beginning of a longer new word catches `roo` + ` room`, even when a dictionary
-        // happens to recognize `roo`. A known completed word such as `car` may still start a phrase.
-        if let prefix, completion.first?.isWhitespace == true {
-            let firstWord = String(completion.drop(while: { $0.isWhitespace }).prefix(while: { $0.isLetter }))
-            let repeatsFragment = firstWord.count > prefix.count
-                && firstWord.lowercased().hasPrefix(prefix.lowercased())
-            if repeatsFragment || spellingAssessment(prefix) == .correctableTypo {
-                return .suppress(.abandonedWord(word: prefix))
-            }
+        if let prefix, abandons(prefix: prefix, completion: completion, spellingAssessment: spellingAssessment) {
+            return .suppress(.abandonedWord(word: prefix))
         }
         if !isFinal {
             switch leadingWordProbe(precedingText: precedingText, completion: completion) {
@@ -165,6 +157,19 @@ nonisolated enum CompletionSeamGuard {
         let result = basicVerdict(precedingText: precedingText, completion: completion,
                                   spellingAssessment: spellingAssessment)
         return result == .allow ? .show(text: completion, wordOnly: false) : .suppress(result)
+    }
+
+    /// A generated boundary cannot silently abandon a fragment. Repeating that fragment as
+    /// the beginning of a longer new word catches `roo` + ` room`, even when a dictionary
+    /// happens to recognize `roo`. A known completed word such as `car` may still start a phrase.
+    private static func abandons(
+        prefix: String, completion: String, spellingAssessment: (String) -> SpellingAssessment
+    ) -> Bool {
+        guard completion.first?.isWhitespace == true else { return false }
+        let firstWord = String(completion.drop(while: { $0.isWhitespace }).prefix(while: { $0.isLetter }))
+        let repeatsFragment = firstWord.count > prefix.count
+            && firstWord.lowercased().hasPrefix(prefix.lowercased())
+        return repeatsFragment || spellingAssessment(prefix) == .correctableTypo
     }
 
     /// Examines only the lexical token touching the caret. Nil delegates code-like tokens to

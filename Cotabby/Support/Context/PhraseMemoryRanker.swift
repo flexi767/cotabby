@@ -30,6 +30,37 @@ enum PhraseMemoryRanker {
     /// How many words back from the caret a continuation match may start.
     static let maximumMatchWords = 6
 
+    /// How strongly `phrase` applies at the caret, or nil when it should not be offered.
+    private static func score(
+        _ phrase: LearnedPhrase, prefixWords: [String], prefixKey: String, bundleIdentifier: String?, now: Date
+    ) -> Double? {
+        guard phrase.count >= minimumCountToSuggest else { return nil }
+        // Already written in full: repeating it invites the model to duplicate text the writer
+        // can see on screen.
+        guard !prefixKey.contains(phrase.key) else { return nil }
+
+        let phraseWords = phrase.key.split(separator: " ").map(String.init)
+        let matchedWords = continuationMatchLength(phraseWords: phraseWords, prefixWords: prefixWords)
+        let isSameApp = bundleIdentifier.map { phrase.bundleIdentifiers.contains($0) } ?? false
+
+        if matchedWords == 0 {
+            // Ambient favorite: needs both a higher count and this app's endorsement.
+            guard isSameApp, phrase.count >= minimumCountForAmbient else { return nil }
+        }
+
+        var score = 0.0
+        if matchedWords > 0 {
+            score += 6.0 + Double(matchedWords)
+        }
+        score += overlapBonus(phraseWords: phraseWords, prefixWords: prefixWords)
+        score += log2(Double(phrase.count))
+        score += recencyBonus(lastUsedAt: phrase.lastUsedAt, now: now)
+        if isSameApp {
+            score += 0.8
+        }
+        return score
+    }
+
     /// The phrases to state in the prompt, strongest first.
     static func selected(
         from snapshot: PhraseMemorySnapshot,
@@ -45,33 +76,10 @@ enum PhraseMemoryRanker {
         guard !prefixWords.isEmpty else { return [] }
         let prefixKey = prefixWords.joined(separator: " ")
 
-        var scored: [(phrase: LearnedPhrase, score: Double)] = []
-        for phrase in snapshot.phrases {
-            guard phrase.count >= minimumCountToSuggest else { continue }
-            // Already written in full: repeating it invites the model to duplicate text the writer
-            // can see on screen.
-            guard !prefixKey.contains(phrase.key) else { continue }
-
-            let phraseWords = phrase.key.split(separator: " ").map(String.init)
-            let matchedWords = continuationMatchLength(phraseWords: phraseWords, prefixWords: prefixWords)
-            let isSameApp = bundleIdentifier.map { phrase.bundleIdentifiers.contains($0) } ?? false
-
-            if matchedWords == 0 {
-                // Ambient favorite: needs both a higher count and this app's endorsement.
-                guard isSameApp, phrase.count >= minimumCountForAmbient else { continue }
-            }
-
-            var score = 0.0
-            if matchedWords > 0 {
-                score += 6.0 + Double(matchedWords)
-            }
-            score += overlapBonus(phraseWords: phraseWords, prefixWords: prefixWords)
-            score += log2(Double(phrase.count))
-            score += recencyBonus(lastUsedAt: phrase.lastUsedAt, now: now)
-            if isSameApp {
-                score += 0.8
-            }
-            scored.append((phrase, score))
+        let scored: [(phrase: LearnedPhrase, score: Double)] = snapshot.phrases.compactMap { phrase in
+            score(phrase, prefixWords: prefixWords, prefixKey: prefixKey,
+                  bundleIdentifier: bundleIdentifier, now: now)
+                .map { (phrase, $0) }
         }
 
         let ordered = scored.sorted { lhs, rhs in

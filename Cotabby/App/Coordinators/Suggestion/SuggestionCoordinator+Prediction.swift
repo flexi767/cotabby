@@ -1041,7 +1041,7 @@ extension SuggestionCoordinator {
                   result: result,
                   request: latestDispatchedRequest,
                   liveGeneration: liveContext.generation,
-                  isDisabled: userDefaults.bool(forKey: Self.unusableCompletionRetryDisabledDefaultsKey)
+                  isDisabled: userDefaults.bool(forKey: Self.retryDisabledDefaultsKey)
               ),
               var request = latestDispatchedRequest else { return }
         request.retryBannedSeedToken = token
@@ -1074,7 +1074,7 @@ extension SuggestionCoordinator {
         insistentRetryCount += 1
         // Discarding the unusable answer hid the overlay, which closed the press's window; hold the
         // press again so the retry's first word is still written.
-        armPostExhaustionAcceptance(windowSeconds: Self.requestedSuggestionAcceptanceWindowSeconds)
+        armPostExhaustionAcceptance(windowSeconds: Self.requestedAcceptanceWindowSeconds)
         postExhaustionAcceptanceState.queueAcceptIfArmed()
         request.insists = true
         // Ban the opening the failed answer chose, so the next attempt cannot simply repeat it.

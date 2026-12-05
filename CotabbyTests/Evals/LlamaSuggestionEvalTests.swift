@@ -314,7 +314,7 @@ final class LlamaSuggestionEvalTests: XCTestCase {
         // Mirrors the coordinator's one-shot retry: an unusable first completion is generated once
         // more with its opening token banned. Set the coordinator's kill-switch key in the test host's
         // defaults (`com.jacobfu.tabby.testhost`) to measure the pipeline without it.
-        let retryDisabled = UserDefaults.standard.bool(forKey: SuggestionCoordinator.unusableCompletionRetryDisabledDefaultsKey)
+        let retryDisabled = UserDefaults.standard.bool(forKey: SuggestionCoordinator.retryDisabledDefaultsKey)
         var attemptRequest = request
         // Logprobs are computed alongside sampling and do not change what is sampled.
         attemptRequest.measuresConfidence = true

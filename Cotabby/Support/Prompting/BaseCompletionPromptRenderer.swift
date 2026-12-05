@@ -124,13 +124,10 @@ enum BaseCompletionPromptRenderer {
         let prefix = kept.first { $0.name == "prefix" }?.content ?? ""
         let preface = kept.filter { $0.name != "prefix" }.map(\.content)
 
-        guard !preface.isEmpty else {
-            // No context to condition on: hand the model the bare text and let it continue.
-            return prefix
-        }
         // A blank line separates the conditioning preface from the live text without a label the
-        // model could copy. The prefix remains the final bytes of the prompt.
-        return preface.joined(separator: "\n") + "\n\n" + prefix
+        // model could copy. The prefix remains the final bytes of the prompt. With no context to
+        // condition on, the model gets the bare text and continues it.
+        return preface.isEmpty ? prefix : preface.joined(separator: "\n") + "\n\n" + prefix
     }
 
     /// Token-aware budgeting (opt-in): when a token budget is supplied, fill sections against an

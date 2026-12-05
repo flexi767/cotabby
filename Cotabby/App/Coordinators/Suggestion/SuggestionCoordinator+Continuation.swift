@@ -9,6 +9,20 @@ extension SuggestionCoordinator {
         preparedContinuation = nil
     }
 
+    private func continuationPlan(
+        after session: ActiveSuggestionSession, rawContext: FocusedInputSnapshot
+    ) -> SuggestionContinuationPlan? {
+        if case let .correction(typo) = session.kind {
+            return TypoCorrectionReplacementPlanner.plan(precedingText: rawContext.precedingText,
+                expectedTypo: typo, correctedWord: session.fullText, requiresTrailingSpace: false)
+                .flatMap { SuggestionContinuationPlan.correcting($0, in: rawContext) }
+        }
+        guard session.consumedCharacterCount == 0,
+              CaretWordContext.unfinishedWord(in: rawContext.precedingText) != nil,
+              !session.fullText.contains(where: { $0.isWhitespace }) else { return nil }
+        return SuggestionContinuationPlan.completing(session.fullText, in: rawContext)
+    }
+
     /// Only terminal word endings need another request. A model-provided phrase stays in its
     /// original session; prefetch never replaces those words with a different model guess.
     func prepareContinuation(after session: ActiveSuggestionSession, rawContext: FocusedInputSnapshot) {
@@ -18,18 +32,7 @@ extension SuggestionCoordinator {
         guard settingsSnapshot.selectedEngine != .openAICompatible,
               !userDefaults.bool(forKey: Self.speculativePrefetchDisabledDefaultsKey),
               currentDisabledReason(focusSnapshot: focusModel.snapshot) == nil else { return }
-        let plan: SuggestionContinuationPlan?
-        if case let .correction(typo) = session.kind {
-            plan = TypoCorrectionReplacementPlanner.plan(precedingText: rawContext.precedingText,
-                expectedTypo: typo, correctedWord: session.fullText, requiresTrailingSpace: false)
-                .flatMap { SuggestionContinuationPlan.correcting($0, in: rawContext) }
-        } else {
-            guard session.consumedCharacterCount == 0,
-                  CaretWordContext.unfinishedWord(in: rawContext.precedingText) != nil,
-                  !session.fullText.contains(where: { $0.isWhitespace }) else { return }
-            plan = SuggestionContinuationPlan.completing(session.fullText, in: rawContext)
-        }
-        guard let plan else { return }
+        guard let plan = continuationPlan(after: session, rawContext: rawContext) else { return }
         cancelPreparedContinuation()
         preparedContinuation = PreparedContinuation(plan: plan, sourceSession: session)
 

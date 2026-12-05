@@ -320,7 +320,6 @@ struct ContextPaneView: View {
         return isEnabled ? summary : summary + " Paused."
     }
 
-
     private var characterCountLabel: String {
         let current = suggestionSettings.extendedContext.count
         let maximum = SuggestionSettingsStore.maximumExtendedContextCharacters

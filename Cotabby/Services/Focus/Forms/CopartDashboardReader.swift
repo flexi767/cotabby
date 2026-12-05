@@ -124,7 +124,7 @@ final class CopartDashboardReader {
 
     /// Subtrees with no board in them: upcoming lots, the footer, the image strips.
     private static let skippedClasses: Set<String> = [
-        "megaFutureLotAreaWrapper", "futureLot", "footer-container", "img-thumbnail-item",
+        "megaFutureLotAreaWrapper", "futureLot", "footer-container", "img-thumbnail-item"
     ]
 
     private static func firstStaticText(in root: AXUIElement) -> AXUIElement? {

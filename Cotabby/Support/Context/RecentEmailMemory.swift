@@ -17,9 +17,15 @@ nonisolated struct RecentEmailMemory: Sendable {
         let enteredAt: Date
     }
 
+    private struct Field: Sendable {
+        let processIdentifier: Int32
+        let elementIdentifier: String
+        let text: String
+    }
+
     private(set) var entry: Entry?
     /// The field being edited and its latest text; becomes `entry` when focus leaves it.
-    private var current: (processIdentifier: Int32, elementIdentifier: String, text: String)?
+    private var current: Field?
 
     /// The field `observe` last saw, for telling a newly focused field from the same one.
     var currentElementIdentifier: String? { current?.elementIdentifier }
@@ -44,7 +50,7 @@ nonisolated struct RecentEmailMemory: Sendable {
             current = nil
             return
         }
-        current = (processIdentifier, elementIdentifier, text)
+        current = Field(processIdentifier: processIdentifier, elementIdentifier: elementIdentifier, text: text)
     }
 
     /// The rest of the remembered email for this field, or nil. `typed` is the field's text before

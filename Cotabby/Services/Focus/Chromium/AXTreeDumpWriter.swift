@@ -50,6 +50,17 @@ enum AXTreeDumpWriter {
         )
     }
 
+    /// The web area holding `element` (or `element` itself), looking up to 60 ancestors.
+    private static func webArea(containing element: AXUIElement) -> AXUIElement? {
+        var climb = element
+        for _ in 0..<60 {
+            if AXHelper.stringValue(for: kAXRoleAttribute as CFString, on: climb) == "AXWebArea" { return climb }
+            guard let parent = AXHelper.parentElement(of: climb) else { break }
+            climb = parent
+        }
+        return nil
+    }
+
     /// Renders the focused element plus its ancestors and children to plain text and overwrites
     /// `cotabby-ax-dump.txt` in the captures folder. The file is overwritten so the user (or an AI debugger)
     /// always inspects the latest snapshot at a stable path.
@@ -90,14 +101,7 @@ enum AXTreeDumpWriter {
 
         // The whole page's fields and text, from the web area: what a page-level feature (such as
         // reading the vehicle on an offer page) can rely on, and how it is labelled.
-        var webArea: AXUIElement?
-        var climb = focusedElement
-        for _ in 0..<60 {
-            if AXHelper.stringValue(for: kAXRoleAttribute as CFString, on: climb) == "AXWebArea" { webArea = climb; break }
-            guard let parent = AXHelper.parentElement(of: climb) else { break }
-            climb = parent
-        }
-        if let webArea {
+        if let webArea = webArea(containing: focusedElement) {
             out += "\n-- Page (fields and text in the web area) --\n"
             dumpFormContext(of: webArea, into: &out, depth: 0, budget: 400)
         }

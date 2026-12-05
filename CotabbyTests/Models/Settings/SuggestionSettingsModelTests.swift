@@ -630,6 +630,22 @@ final class SuggestionSettingsModelTests: XCTestCase {
         XCTAssertEqual(model.disabledAppRules.first?.displayName, "Example")
     }
 
+    func test_passwordsAppIsExcludedOnceSoRemovingTheRuleSticks() {
+        let model = makeModel()
+        model.excludePasswordsAppByDefault()
+        XCTAssertTrue(model.isApplicationDisabled(bundleIdentifier: "com.apple.Passwords"))
+        XCTAssertTrue(makeModel().isApplicationDisabled(bundleIdentifier: "com.apple.Passwords"))
+
+        model.removeDisabledApplication(bundleIdentifier: "com.apple.Passwords")
+        let relaunched = makeModel()
+        relaunched.excludePasswordsAppByDefault()
+        XCTAssertFalse(relaunched.isApplicationDisabled(bundleIdentifier: "com.apple.Passwords"))
+
+        relaunched.resetToDefaults()
+        relaunched.excludePasswordsAppByDefault()
+        XCTAssertTrue(relaunched.isApplicationDisabled(bundleIdentifier: "com.apple.Passwords"))
+    }
+
     func test_disableAndRemoveApplication_ignoreInvalidBundles() {
         let model = makeModel()
 

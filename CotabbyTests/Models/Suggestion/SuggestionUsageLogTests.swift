@@ -18,7 +18,7 @@ final class SuggestionUsageLogTests: XCTestCase {
     }
 
     private func makeLog(enabled: Bool = true) -> SuggestionUsageLog {
-        let log = SuggestionUsageLog(userDefaults: defaults, fileURL: fileURL)
+        let log = TestLifetime.retain(SuggestionUsageLog(userDefaults: defaults, fileURL: fileURL))
         log.setEnabled(enabled)
         return log
     }
@@ -56,7 +56,7 @@ final class SuggestionUsageLogTests: XCTestCase {
     // MARK: - Opt-in
 
     func testOffByDefaultAndWritesNothing() throws {
-        let log = SuggestionUsageLog(userDefaults: defaults, fileURL: fileURL)
+        let log = TestLifetime.retain(SuggestionUsageLog(userDefaults: defaults, fileURL: fileURL))
         XCTAssertFalse(log.isEnabled, "absent key must mean off")
         show(log, at: "See you ", "tomorrow")
         log.observe(elementIdentifier: "field", precedingText: "See you tomorrow")
@@ -71,7 +71,7 @@ final class SuggestionUsageLogTests: XCTestCase {
         log.setEnabled(false)
         log.finishPending()
         XCTAssertEqual(try records(log), [])
-        XCTAssertFalse(SuggestionUsageLog(userDefaults: defaults, fileURL: fileURL).isEnabled)
+        XCTAssertFalse(TestLifetime.retain(SuggestionUsageLog(userDefaults: defaults, fileURL: fileURL)).isEnabled)
     }
 
     func testSecureFieldsTerminalsAndCodeEditorsAreNeverRecorded() throws {
@@ -199,7 +199,7 @@ final class SuggestionUsageLogTests: XCTestCase {
         log.finishPending()
         log.waitForPendingWrites()
         XCTAssertEqual(log.recordCount, 2)
-        XCTAssertEqual(SuggestionUsageLog(userDefaults: defaults, fileURL: fileURL).recordCount, 2)
+        XCTAssertEqual(TestLifetime.retain(SuggestionUsageLog(userDefaults: defaults, fileURL: fileURL)).recordCount, 2)
         log.deleteAll()
         XCTAssertEqual(log.recordCount, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))

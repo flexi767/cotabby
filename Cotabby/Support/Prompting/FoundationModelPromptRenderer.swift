@@ -90,6 +90,27 @@ enum FoundationModelPromptRenderer {
         "Continuation: proposal we discussed last week."
     ]
 
+    /// The same sanitized surface facts the llama preface states: the window title (subject,
+    /// document, channel) and the web domain are the strongest on-topic cues available. Apple's
+    /// session cache holds instructions, not the per-request prompt, so per-app variance here
+    /// costs nothing.
+    private static func surfaceLines(_ surface: SurfaceContext?) -> [String] {
+        guard let surface else { return [] }
+        var lines: [String] = []
+        if let title = surface.windowTitle {
+            lines.append("The window is titled \"\(title)\".")
+        }
+        if let domain = surface.domain {
+            lines.append("The user is on \(domain).")
+        }
+        // Same fact the llama preface states; dropping it here made the two prompts disagree
+        // about what the field is for (the placeholder is often the only label a field has).
+        if let placeholder = surface.fieldPlaceholder {
+            lines.append("The text field is labeled \"\(placeholder)\".")
+        }
+        return lines
+    }
+
     /// The request prompt stays short and concrete.
     /// Foundation Models tends to behave more reliably when the prompt describes the immediate task
     /// and the stable rules live in session instructions instead of being mixed together.
@@ -113,23 +134,7 @@ enum FoundationModelPromptRenderer {
             sections.append(toneHint)
         }
 
-        // The same sanitized surface facts the llama preface states: the window title (subject,
-        // document, channel) and the web domain are the strongest on-topic cues available. Apple's
-        // session cache holds instructions, not the per-request prompt, so per-app variance here
-        // costs nothing.
-        if let surface = request.surfaceContext {
-            if let title = surface.windowTitle {
-                sections.append("The window is titled \"\(title)\".")
-            }
-            if let domain = surface.domain {
-                sections.append("The user is on \(domain).")
-            }
-            // Same fact the llama preface states; dropping it here made the two prompts disagree
-            // about what the field is for (the placeholder is often the only label a field has).
-            if let placeholder = surface.fieldPlaceholder {
-                sections.append("The text field is labeled \"\(placeholder)\".")
-            }
-        }
+        sections.append(contentsOf: surfaceLines(request.surfaceContext))
 
         if let summary = request.visualContextSummary,
            !summary.isEmpty {

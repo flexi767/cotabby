@@ -208,7 +208,7 @@ final class SuggestionCoordinator: ObservableObject {
     static let phraseFastPathDisabledDefaultsKey = "cotabbyPhraseFastPathDisabled"
     static let speculativePrefetchDisabledDefaultsKey = "cotabbySpeculativePrefetchDisabled"
     /// Hidden kill switch for `UnusableCompletionRetryPolicy`; the retry is on unless this is set.
-    static let unusableCompletionRetryDisabledDefaultsKey = "cotabbyUnusableCompletionRetryDisabled"
+    static let retryDisabledDefaultsKey = "cotabbyUnusableCompletionRetryDisabled"
     static let continuationPrefetchDisabledDefaultsKey = "cotabbyContinuationPrefetchDisabled"
 
     /// The outstanding bet on text the host has not published yet; `apply` and the host-publish
