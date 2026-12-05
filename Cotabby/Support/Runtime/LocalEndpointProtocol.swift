@@ -122,7 +122,7 @@ nonisolated enum LocalEndpointProtocol {
     private static let templateMarkers = [
         "<start_of_turn>", "<end_of_turn>", "<|im_start|>", "<|im_end|>", "<|eot_id|>",
         "<|start_header_id|>", "<|end_header_id|>", "<bos>", "<eos>",
-        "<|turn>", "<turn|>", "<|channel>", "<channel|>", "<|think|>",
+        "<|turn>", "<turn|>", "<|channel>", "<channel|>", "<|think|>"
     ]
 
     static func withoutTemplateMarkers(_ text: String) -> String {
@@ -252,6 +252,8 @@ nonisolated enum LocalEndpointProtocol {
             func string() -> String? {
                 guard let length = integer(UInt64.self), length <= UInt64(raw.count - offset) else { return nil }
                 defer { offset += Int(length) }
+                // Lossy on purpose: one malformed byte in model metadata must not drop the field.
+                // swiftlint:disable:next optional_data_string_conversion
                 return String(decoding: raw[offset ..< offset + Int(length)], as: UTF8.self)
             }
             // Byte size of one fixed-width value type; nil for string (8), array (9) or unknown.
@@ -341,17 +343,17 @@ nonisolated enum LocalEndpointProtocol {
         guard stream else {
             return json(status: 200, [
                 "id": id, "object": "chat.completion", "created": created, "model": modelID,
-                "choices": [["index": 0, "message": ["role": "assistant", "content": text], "finish_reason": "stop"]],
+                "choices": [["index": 0, "message": ["role": "assistant", "content": text], "finish_reason": "stop"]]
             ])
         }
         // Streaming clients get the whole answer as one chunk: the runtime finishes before replying.
         func chunk(_ delta: [String: Any], finish: Any) -> String {
             let object: [String: Any] = [
                 "id": id, "object": "chat.completion.chunk", "created": created, "model": modelID,
-                "choices": [["index": 0, "delta": delta, "finish_reason": finish]],
+                "choices": [["index": 0, "delta": delta, "finish_reason": finish]]
             ]
             let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
-            return "data: \(String(decoding: data, as: UTF8.self))\n\n"
+            return "data: \(String(bytes: data, encoding: .utf8) ?? "")\n\n"
         }
         let events = chunk(["role": "assistant", "content": text], finish: NSNull())
             + chunk([:], finish: "stop") + "data: [DONE]\n\n"

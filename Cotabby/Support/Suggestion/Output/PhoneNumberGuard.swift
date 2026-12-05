@@ -27,7 +27,7 @@ enum PhoneNumberGuard {
     /// Dates and decimals that would otherwise read as six-plus digit runs.
     private static let nonPhonePatterns = [
         #"^\d{4}[-./]\d{1,2}[-./]\d{1,2}$"#,      // 2026-10-02
-        #"^\d{1,2}[-./]\d{1,2}[-./]\d{2,4}$"#,    // 02.10.2026, 10/02/26
+        #"^\d{1,2}[-./]\d{1,2}[-./]\d{2,4}$"#    // 02.10.2026, 10/02/26
     ]
 
     struct Run: Equatable {

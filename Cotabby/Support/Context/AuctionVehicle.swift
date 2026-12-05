@@ -63,13 +63,21 @@ nonisolated struct AuctionVehicle: Equatable, Sendable {
         /// also names diesel.
         init?(brandstof: String) {
             let value = brandstof.lowercased()
-            if value.contains("plug") || value.contains("phev") { self = .pluginHybrid }
-            else if value.contains("hybr") { self = .hybrid }
-            else if value.contains("elektr") || value.contains("électr") || value.contains("electr") { self = .electric }
-            else if value.contains("diesel") { self = .diesel }
-            else if value.contains("benzin") || value.contains("essence") || value.contains("petrol") { self = .petrol }
-            else if value.contains("lpg") || value.contains("gpl") || value.contains("autogas") { self = .lpg }
-            else { return nil }
+            if value.contains("plug") || value.contains("phev") {
+                self = .pluginHybrid
+            } else if value.contains("hybr") {
+                self = .hybrid
+            } else if value.contains("elektr") || value.contains("électr") || value.contains("electr") {
+                self = .electric
+            } else if value.contains("diesel") {
+                self = .diesel
+            } else if value.contains("benzin") || value.contains("essence") || value.contains("petrol") {
+                self = .petrol
+            } else if value.contains("lpg") || value.contains("gpl") || value.contains("autogas") {
+                self = .lpg
+            } else {
+                return nil
+            }
         }
     }
 
@@ -90,7 +98,7 @@ nonisolated struct AuctionVehicle: Equatable, Sendable {
                 lastRegistration.map(Self.monthYear),
                 power.map { Self.compact($0, unit: "kW") },
                 displacement.map { Self.compact($0, unit: "cc") },
-                brandstof.map { Fuel(brandstof: $0)?.letter ?? $0 },
+                brandstof.map { Fuel(brandstof: $0)?.letter ?? $0 }
             ].compactMap { $0 }.filter { !$0.isEmpty }
             return parts.isEmpty ? nil : parts.joined(separator: " · ")
         }
@@ -124,7 +132,7 @@ nonisolated struct AuctionVehicle: Equatable, Sendable {
         "lastRegistration": ["laatste inschr", "laatste inschrijving", "dernière immat", "derniere immat"],
         "power": ["vermogen", "puissance"],
         "displacement": ["cilinderinhoud", "cylindrée", "cylindree"],
-        "fuel": ["brandstof", "carburant"],
+        "fuel": ["brandstof", "carburant"]
     ]
 
     private static let copartLabels: [String: [String]] = [
@@ -133,13 +141,13 @@ nonisolated struct AuctionVehicle: Equatable, Sendable {
         "year": ["jahr", "year"],
         "firstRegistration": ["erstzulassung", "erstzulassungsdatum", "first registration", "registration date"],
         "fuel": ["kraftstoff", "fuel"],
-        "power": ["motorleistung", "leistung"],
+        "power": ["motorleistung", "leistung"]
     ]
 
     /// Makes whose name is two words in a Copart title ("2019 Land Rover Discovery ..."); any other
     /// make is the title's first word after the year.
     private static let twoWordMakes: Set<String> = [
-        "land rover", "alfa romeo", "aston martin", "rolls royce", "lynk &", "great wall",
+        "land rover", "alfa romeo", "aston martin", "rolls royce", "lynk &", "great wall"
     ]
 
     /// The vehicle on an Informex offer page, or nil when the page names no make.

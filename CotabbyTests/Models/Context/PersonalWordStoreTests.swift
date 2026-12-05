@@ -22,7 +22,7 @@ final class PersonalWordStoreTests: XCTestCase {
     }
 
     func testSeedsOnceFromLearnedPhrasesWeightedByCount() {
-        let store = PersonalWordStore(fileURL: fileURL)
+        let store = TestLifetime.retain(PersonalWordStore(fileURL: fileURL))
         store.seedIfEmpty(from: phrases([("see you tomorrow then", 3)]))
         XCTAssertEqual(store.model.prediction(precedingText: "ok see you ", maximumWords: 1), "tomorrow")
         let before = store.model
@@ -31,10 +31,10 @@ final class PersonalWordStoreTests: XCTestCase {
     }
 
     func testPersistsAcrossLaunchesPrivately() throws {
-        let store = PersonalWordStore(fileURL: fileURL)
+        let store = TestLifetime.retain(PersonalWordStore(fileURL: fileURL))
         store.record(committedText: "see you tomorrow.")
         store.waitForPendingWrites()
-        let reloaded = PersonalWordStore(fileURL: fileURL)
+        let reloaded = TestLifetime.retain(PersonalWordStore(fileURL: fileURL))
         // Compared by content: timestamps lose sub-second precision in the file, which is harmless.
         XCTAssertEqual(Set(reloaded.model.words.keys), Set(store.model.words.keys))
         XCTAssertEqual(reloaded.model.followers, store.model.followers)
@@ -44,7 +44,7 @@ final class PersonalWordStoreTests: XCTestCase {
     }
 
     func testAcceptedWordsEarnExtraWeightInTheirContext() {
-        let store = PersonalWordStore(fileURL: fileURL)
+        let store = TestLifetime.retain(PersonalWordStore(fileURL: fileURL))
         store.record(committedText: "see you tomorrow.")
         store.record(committedText: "see you tomorrow.")
         XCTAssertNil(store.model.prediction(precedingText: "ok see you ", maximumWords: 1))
@@ -53,31 +53,31 @@ final class PersonalWordStoreTests: XCTestCase {
     }
 
     func testMidWordAcceptGluesOntoThePartialWord() {
-        let store = PersonalWordStore(fileURL: fileURL)
+        let store = TestLifetime.retain(PersonalWordStore(fileURL: fileURL))
         store.recordAccepted(precedingText: "see you tomo", acceptedText: "rrow")
         XCTAssertNotNil(store.model.words["tomorrow"], "learned as one word")
         XCTAssertNil(store.model.words["rrow"])
     }
 
     func testKnownNumbersPersistAndAreForgotten() {
-        let store = PersonalWordStore(fileURL: fileURL)
+        let store = TestLifetime.retain(PersonalWordStore(fileURL: fileURL))
         store.record(committedText: "Call 0888 123 456.", excludingAcceptedDigits: [])
         store.record(committedText: "Or 0877 555 444.", excludingAcceptedDigits: ["555444"])
         store.waitForPendingWrites()
-        let reloaded = PersonalWordStore(fileURL: fileURL)
+        let reloaded = TestLifetime.retain(PersonalWordStore(fileURL: fileURL))
         XCTAssertTrue(reloaded.knownNumbers.contains(digits: "0888123456"))
         XCTAssertFalse(reloaded.knownNumbers.contains(digits: "0877555444"), "accepted digits never become history")
         reloaded.forgetAll()
-        XCTAssertTrue(PersonalWordStore(fileURL: fileURL).knownNumbers.isEmpty)
+        XCTAssertTrue(TestLifetime.retain(PersonalWordStore(fileURL: fileURL)).knownNumbers.isEmpty)
     }
 
     func testForgetRemovesEverything() {
-        let store = PersonalWordStore(fileURL: fileURL)
+        let store = TestLifetime.retain(PersonalWordStore(fileURL: fileURL))
         store.record(committedText: "see you tomorrow.")
         store.waitForPendingWrites()
         store.forgetAll()
         XCTAssertEqual(store.wordCount, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
-        XCTAssertTrue(PersonalWordStore(fileURL: fileURL).model.isEmpty)
+        XCTAssertTrue(TestLifetime.retain(PersonalWordStore(fileURL: fileURL)).model.isEmpty)
     }
 }

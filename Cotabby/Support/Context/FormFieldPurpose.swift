@@ -57,18 +57,18 @@ nonisolated enum FormFieldPurpose: Equatable, Sendable {
         "bestätigungscode", "sicherheitscode", "verifizierungscode", "einmalcode", "zahlencode",
         "verificatiecode", "beveiligingscode", "bevestigingscode", "code de vérification",
         "code de sécurité", "code de confirmation", "código de verificación", "código de seguridad",
-        "codice di verifica", "код подтверждения", "код за потвърждение", "проверочный код",
+        "codice di verifica", "код подтверждения", "код за потвърждение", "проверочный код"
     ]
     private static let codeWords: Set<String> = ["otp", "totp", "2fa", "mfa", "tan", "pin"]
     private static let emailWords: Set<String> = [
         "courriel", "correo", "почта", "имейл", "емейл", "emailadres", "emailadresse", "mailadres",
-        "mailadresse",
+        "mailadresse"
     ]
     private static let repeatPhrases = ["re enter", "type again", "enter again", "nochmals", "noch einmal"]
     private static let repeatWords: Set<String> = [
         "confirm", "confirmation", "repeat", "retype", "reenter", "again", "verify", "verification",
         "wiederholen", "wiederholung", "bestätigen", "bestätigung", "herhaal", "herhalen", "bevestig",
         "bevestigen", "bevestiging", "confirmer", "répéter", "confirmar", "repetir", "conferma",
-        "ripeti", "повторите", "подтвердите", "повторете", "потвърдете",
+        "ripeti", "повторите", "подтвердите", "повторете", "потвърдете"
     ]
 }

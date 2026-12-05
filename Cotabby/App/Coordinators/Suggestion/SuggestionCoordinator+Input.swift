@@ -328,6 +328,22 @@ extension SuggestionCoordinator {
         }
     }
 
+    /// Feeds the typing-rhythm and dismissal memories from one keystroke.
+    private func recordTypingSignals(_ event: CapturedInputEvent) {
+        if event.kind == .textMutation, let raw = focusModel.snapshot.context {
+            let context = interactionState.materializeContext(from: raw)
+            typingCadence.record(identityKey: context.focusedInputIdentityKey, characters: event.characters,
+                                 at: ProcessInfo.processInfo.systemUptime)
+        }
+        if event.kind == .dismissal, let session = interactionState.activeSession,
+           let raw = focusModel.snapshot.context {
+            let context = interactionState.materializeContext(from: raw)
+            dismissalMemory.record(identityKey: context.suggestionSessionIdentityKey,
+                                   precedingText: context.precedingText, trailingText: context.trailingText,
+                                   completion: session.remainingText, at: ProcessInfo.processInfo.systemUptime)
+        }
+    }
+
     func handleInputEvent(_ event: CapturedInputEvent) -> Bool {
         recordInputPresentationTiming(event)
         visualContextCoordinator.noteUserActivity()
@@ -360,18 +376,7 @@ extension SuggestionCoordinator {
             releasePostExhaustionAcceptanceWindow()
         }
 
-        if event.kind == .textMutation, let raw = focusModel.snapshot.context {
-            let context = interactionState.materializeContext(from: raw)
-            typingCadence.record(identityKey: context.focusedInputIdentityKey, characters: event.characters,
-                                 at: ProcessInfo.processInfo.systemUptime)
-        }
-        if event.kind == .dismissal, let session = interactionState.activeSession,
-           let raw = focusModel.snapshot.context {
-            let context = interactionState.materializeContext(from: raw)
-            dismissalMemory.record(identityKey: context.suggestionSessionIdentityKey,
-                                   precedingText: context.precedingText, trailingText: context.trailingText,
-                                   completion: session.remainingText, at: ProcessInfo.processInfo.systemUptime)
-        }
+        recordTypingSignals(event)
 
         if event.kind == .acceptance {
             let isPlainTab = event.keyCode == Self.tabKeyCode

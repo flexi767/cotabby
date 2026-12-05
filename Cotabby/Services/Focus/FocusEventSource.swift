@@ -26,7 +26,7 @@ final class FocusEventSource {
         kAXFocusedWindowChangedNotification,
         kAXMainWindowChangedNotification,
         kAXWindowMovedNotification,
-        kAXWindowResizedNotification,
+        kAXWindowResizedNotification
     ]
 
     /// Short, like the poll's: registering talks to the app, and a hung app must not stall the

@@ -568,7 +568,7 @@ extension SuggestionCoordinator {
     /// How long a press of the character accept key with nothing on screen waits for the suggestion
     /// it asked for (debounce plus an on-device generation, with room for a slow one). If nothing
     /// arrives the press simply did nothing.
-    static let requestedSuggestionAcceptanceWindowSeconds: TimeInterval = 2.5
+    static let requestedAcceptanceWindowSeconds: TimeInterval = 2.5
 
     /// The character accept key (the key above Tab) was pressed with nothing to accept. Instead of
     /// letting it type "^" into the field, ask for a suggestion now and write its first word as soon
@@ -580,7 +580,7 @@ extension SuggestionCoordinator {
             CotabbyLogger.app.info("Accept key pressed with nothing to accept; not requesting: \(disabledReason)")
             return
         }
-        armPostExhaustionAcceptance(windowSeconds: Self.requestedSuggestionAcceptanceWindowSeconds)
+        armPostExhaustionAcceptance(windowSeconds: Self.requestedAcceptanceWindowSeconds)
         postExhaustionAcceptanceState.queueAcceptIfArmed()
         insistentRetryCount = 0
         CotabbyLogger.app.info("Accept key pressed with nothing to accept; requesting a suggestion")

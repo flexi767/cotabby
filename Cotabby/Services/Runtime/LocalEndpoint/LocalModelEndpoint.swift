@@ -117,7 +117,7 @@ final class LocalModelEndpoint: @unchecked Sendable {
                 )
                 CotabbyLogger.runtime.info("Local endpoint answered", metadata: [
                     "messages": .stringConvertible(chat.messages.count),
-                    "ms": .stringConvertible(Int(Date().timeIntervalSince(started) * 1000)),
+                    "ms": .stringConvertible(Int(Date().timeIntervalSince(started) * 1000))
                 ])
                 return LocalEndpointProtocol.chatCompletion(
                     text: LocalEndpointProtocol.cleanedAnswer(output.text), modelID: modelID, stream: chat.stream,

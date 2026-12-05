@@ -39,12 +39,12 @@ final class VehicleSearchOverlayController: NSObject {
 
     private static let faviconURLs: [AuctionVehicle.SearchTarget: URL] = [
         .mobileBG: URL(string: "https://www.mobile.bg/favicon.ico")!,
-        .mobileDE: URL(string: "https://www.mobile.de/favicon.ico")!,
+        .mobileDE: URL(string: "https://www.mobile.de/favicon.ico")!
     ]
 
     private static let tooltips: [AuctionVehicle.SearchTarget: String] = [
         .mobileBG: "Search this vehicle: mobile.bg saved search in scrapeui",
-        .mobileDE: "Search this vehicle: mobile.de results in scrapeui",
+        .mobileDE: "Search this vehicle: mobile.de results in scrapeui"
     ]
 
     /// Shows the panel for `lots` at the right end of `addressBarFrame` (Cocoa coordinates), or
@@ -154,7 +154,7 @@ final class VehicleSearchOverlayController: NSObject {
             "Gebot \(CopartFees.format(fees.salePrice))",
             "Käufergebühr \(CopartFees.format(fees.buyerFee))",
             "Onlinegebotsgebühr \(CopartFees.format(fees.onlineBidFee))",
-            "Bereitstellungsgebühr \(CopartFees.format(fees.pickupFee))",
+            "Bereitstellungsgebühr \(CopartFees.format(fees.pickupFee))"
         ]
         if fees.documentFee > 0 { parts.append("Dokumentengebühr \(CopartFees.format(fees.documentFee))") }
         if let gross = fees.totalIncludingVAT {
@@ -172,7 +172,7 @@ final class VehicleSearchOverlayController: NSObject {
             specs.lastRegistration.map { "Laatste inschr \($0)" },
             specs.power.map { "Vermogen \($0)" },
             specs.displacement.map { "Cilinderinhoud \($0)" },
-            specs.brandstof.map { "Brandstof \($0)" },
+            specs.brandstof.map { "Brandstof \($0)" }
         ].compactMap { $0 }
         return pill(summary, toolTip: parts.joined(separator: "\n"))
     }
@@ -193,7 +193,7 @@ final class VehicleSearchOverlayController: NSObject {
             label.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 7),
             label.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -7),
             label.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
-            pill.heightAnchor.constraint(equalToConstant: Self.buttonSize.height),
+            pill.heightAnchor.constraint(equalToConstant: Self.buttonSize.height)
         ])
         return pill
     }
@@ -265,9 +265,9 @@ final class VehicleSearchOverlayController: NSObject {
         guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return image }
         let bitmap = NSBitmapImageRep(cgImage: cgImage)
         var minX = bitmap.pixelsWide, minY = bitmap.pixelsHigh, maxX = -1, maxY = -1
-        for y in 0..<bitmap.pixelsHigh {
-            for x in 0..<bitmap.pixelsWide where (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.05 {
-                minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
+        for row in 0..<bitmap.pixelsHigh {
+            for column in 0..<bitmap.pixelsWide where (bitmap.colorAt(x: column, y: row)?.alphaComponent ?? 0) > 0.05 {
+                minX = min(minX, column); maxX = max(maxX, column); minY = min(minY, row); maxY = max(maxY, row)
             }
         }
         guard maxX >= minX, maxY >= minY,
