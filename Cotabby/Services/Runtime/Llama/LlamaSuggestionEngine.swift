@@ -33,12 +33,47 @@ final class LlamaSuggestionEngine {
     /// `defaults write` escape hatches for dogfooding and field diagnosis without a rebuild.
     static let confidenceFloorOverrideKey = "cotabbyConfidenceFloorOverride"
     static let argmaxStopDisabledKey = "cotabbyArgmaxStopDisabled"
+    /// A suggestion that would start a new word (the caret follows whitespace) has less to go on
+    /// than one finishing a word, so it must clear a higher bar. Measured on 26,046 judged
+    /// suggestions from the usage log: after a space, 1.5% were taken with a key against 4.3%
+    /// overall, and a -0.5 bar there hides 16% of suggestions while losing 4.5% of key accepts.
+    /// The same loss with one bar everywhere would hide far fewer.
+    static let defaultNewWordConfidenceFloor: Double = -0.5
+    /// `defaults write <app> cotabbyNewWordConfidenceFloor -float -100` turns the higher bar off.
+    static let newWordConfidenceFloorKey = "cotabbyNewWordConfidenceFloor"
 
     static func resolvedConfidenceFloor(_ defaults: UserDefaults = .standard) -> Double {
         guard defaults.object(forKey: confidenceFloorOverrideKey) != nil else {
             return defaultConfidenceFloor
         }
         return defaults.double(forKey: confidenceFloorOverrideKey)
+    }
+
+    static func resolvedNewWordConfidenceFloor(_ defaults: UserDefaults = .standard) -> Double {
+        guard defaults.object(forKey: newWordConfidenceFloorKey) != nil else {
+            return defaultNewWordConfidenceFloor
+        }
+        return defaults.double(forKey: newWordConfidenceFloorKey)
+    }
+
+    /// The bar one request's completion must clear. A pressed accept key that is waiting for words
+    /// (`SuggestionRequest.insists`) takes whatever the model has.
+    static func confidenceFloor(for request: SuggestionRequest, defaults: UserDefaults = .standard) -> Double {
+        guard !request.insists else { return -.infinity }
+        let general = request.confidenceFloorOverride ?? resolvedConfidenceFloor(defaults)
+        guard startsNewWord(request) else { return general }
+        return max(general, resolvedNewWordConfidenceFloor(defaults))
+    }
+
+    /// Whether partial text must wait for the final verdict. Painting a new word and then
+    /// withdrawing it under the higher bar would read as flicker.
+    static func withholdsPartials(for request: SuggestionRequest, defaults: UserDefaults = .standard) -> Bool {
+        !request.insists && startsNewWord(request)
+            && resolvedNewWordConfidenceFloor(defaults) > resolvedConfidenceFloor(defaults)
+    }
+
+    private static func startsNewWord(_ request: SuggestionRequest) -> Bool {
+        request.context.precedingText.last?.isWhitespace == true
     }
 
     /// Mirrors `resolvedConfidenceFloor`: injectable defaults so the disable toggle is testable
@@ -117,7 +152,7 @@ final class LlamaSuggestionEngine {
             // Nil for a single-shot request, so the decode loop schedules no per-token main-actor
             // work that nobody would receive.
             let onPartialRawText: (@Sendable (String) -> Void)?
-            if let onPartial {
+            if let onPartial, !Self.withholdsPartials(for: request) {
                 onPartialRawText = { raw in
                     // Decode-thread callback; normalization and delivery hop to the main actor.
                     // Hops are independent tasks, so a shorter cumulative can land after a longer
@@ -270,8 +305,7 @@ final class LlamaSuggestionEngine {
                 precedingText: request.context.precedingText,
                 trailingText: request.context.trailingText
             ),
-            confidenceFloor: request.insists ? -.infinity
-                : (request.confidenceFloorOverride ?? resolvedConfidenceFloor()),
+            confidenceFloor: confidenceFloor(for: request),
             sentenceStopMinimumWords: max(request.wordRange?.lowWords ?? 0, request.insists ? 1 : 0),
             stopAtArgmaxEOG: request.insists ? false : resolvedStopAtArgmaxEOG(),
             bannedSeedToken: request.retryBannedSeedToken,
