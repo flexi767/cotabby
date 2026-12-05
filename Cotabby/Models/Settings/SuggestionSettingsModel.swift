@@ -1227,6 +1227,13 @@ final class SuggestionSettingsModel: ObservableObject {
         store.saveDisabledAppRules(updatedRules)
     }
 
+    /// Starts with Cotabby off in Apple's Passwords app, where nothing on screen should be read
+    /// or completed. An ordinary rule, listed and removable in the Apps pane.
+    func excludePasswordsAppByDefault() {
+        guard store.claimPasswordsAppExclusion() else { return }
+        disableApplication(bundleIdentifier: "com.apple.Passwords", displayName: "Passwords")
+    }
+
     func removeDisabledApplication(bundleIdentifier: String?) {
         guard let normalizedBundleIdentifier = SuggestionSettingsStore.normalizedBundleIdentifier(bundleIdentifier)
         else {

@@ -65,6 +65,19 @@ final class CotabbyAppEnvironment {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
 
+    /// Whether the focus tracker must skip reading the app in front.
+    private static func isCaptureSuppressed(
+        bundleIdentifier: String?,
+        settings: SuggestionSettingsModel,
+        calendarGuard: CalendarAccessibilityCaptureGuard
+    ) -> Bool {
+        guard settings.isGloballyEnabled, !settings.isTemporarilyPaused else { return true }
+        if let bundleIdentifier, settings.isApplicationDisabled(bundleIdentifier: bundleIdentifier) {
+            return true
+        }
+        return calendarGuard.shouldSuppressCapture(for: bundleIdentifier)
+    }
+
     init() {
         CotabbyLogger.app.info("Building dependency graph")
         let configuration = SuggestionConfiguration.standard
@@ -111,15 +124,10 @@ final class CotabbyAppEnvironment {
             // complete inside its own UI; the focus tracker recognises it by this AX identifier.
             selfCaptureAllowedElementIdentifier: ContextLivePreview.accessibilityIdentifier,
             isCaptureSuppressedForBundle: { bundleIdentifier in
-                guard suggestionSettings.isGloballyEnabled,
-                      !suggestionSettings.isTemporarilyPaused
-                else { return true }
-                if let bundleIdentifier,
-                   suggestionSettings.isApplicationDisabled(bundleIdentifier: bundleIdentifier) {
-                    return true
-                }
-                return calendarAccessibilityCaptureGuard.shouldSuppressCapture(
-                    for: bundleIdentifier
+                Self.isCaptureSuppressed(
+                    bundleIdentifier: bundleIdentifier,
+                    settings: suggestionSettings,
+                    calendarGuard: calendarAccessibilityCaptureGuard
                 )
             }
         )
@@ -430,7 +438,10 @@ final class CotabbyAppEnvironment {
         // One model for Cotabby and the dictation apps that point their "Custom" provider here. Not
         // in the test host, where nothing should bind a port.
         localModelEndpoint = LocalModelEndpoint(runtime: runtimeManager)
-        if !Self.isRunningUnderXCTest { localModelEndpoint.startIfEnabled() }
+        if !Self.isRunningUnderXCTest {
+            suggestionSettings.excludePasswordsAppByDefault()
+            localModelEndpoint.startIfEnabled()
+        }
         self.settingsCoordinator = settingsCoordinator
         self.activationIndicatorController = activationIndicatorController
         self.vehicleSearchOverlayController = vehicleSearchOverlayController
