@@ -175,7 +175,7 @@
     }
     if (lanes.size && lots.length === 0 &&
         [...document.querySelectorAll('td > div')].some(node =>
-          node.textContent.trim() === 'Keine Live Auktionen' && node.getClientRects().length)) {
+          node.getClientRects().length && /^(Keine Live Auktionen|No Live Auctions)$/i.test(node.textContent.trim()))) {
       for (const { record } of lanes.values()) {
         if (!record.closedAt) {
           closeRecord(record, now);

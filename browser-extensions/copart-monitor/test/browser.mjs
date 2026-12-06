@@ -135,7 +135,7 @@ try {
   assert.notEqual(newLot.id, advanced.id);
   assert.deepEqual(newLot.bids.map(bid => bid.cents), [170000]);
   await frame.evaluate(() => {
-    document.querySelector('widget').outerHTML = '<table><tr><td><div>Keine Live Auktionen</div></td></tr></table>';
+    document.querySelector('widget').outerHTML = '<table><tr><td><div>No Live Auctions</div></td></tr></table>';
   });
   await iframe.getByRole('listitem').filter({ hasText: /Los 50740003/ })
     .getByText(/Los beendet · Ergebnis unbekannt/).waitFor();
