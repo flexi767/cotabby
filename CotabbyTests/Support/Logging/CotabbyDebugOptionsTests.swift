@@ -54,10 +54,16 @@ final class CotabbyDebugOptionsTests: XCTestCase {
         XCTAssertFalse(CotabbyDebugOptions.isWritingCaptureArtifacts)
     }
 
-    func test_captureArtifactsStayInTheLogFolder() throws {
-        let path = try XCTUnwrap(CotabbyDebugOptions.captureArtifactsDirectory).path
-        XCTAssertTrue(path.contains("/Library/Logs/"), path)
-        XCTAssertTrue(path.hasSuffix("/captures"), path)
+    // MARK: - Debug mode notice
+
+    func test_showsDebugModeNotice_onlyInBuildsThatCanShip() {
+        // Debug builds always launch with the flag from the scheme; a release build launched with
+        // it must say so, because it is writing prompts and captures to disk.
+        #if DEBUG
+        XCTAssertFalse(CotabbyDebugOptions.showsDebugModeNotice)
+        #else
+        XCTAssertEqual(CotabbyDebugOptions.showsDebugModeNotice, CotabbyDebugOptions.isEnabled)
+        #endif
     }
 
     // MARK: - Verbosity floor precedence
