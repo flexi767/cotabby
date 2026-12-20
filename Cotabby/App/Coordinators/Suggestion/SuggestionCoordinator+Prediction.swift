@@ -912,7 +912,8 @@ extension SuggestionCoordinator {
 
         guard suggestionInserter.replace(
             deletingUTF16Count: replacement.deletingUTF16Count,
-            with: replacement.replacementText
+            with: replacement.replacementText,
+            in: InsertionTarget(snapshot: rawContext)
         ) else {
             let message = suggestionInserter.lastErrorMessage ?? "Automatic correction insertion failed."
             cancelPredictionWork()
@@ -1004,7 +1005,7 @@ extension SuggestionCoordinator {
         var request = request
         request.measuresConfidence = suggestionUsageLog.isEnabled
         // A pressed accept key is waiting on this request (see `requestSuggestionForIdleAcceptKey`).
-        request.insists = postExhaustionAcceptanceState.hasQueuedAccept
+        request.insists = postExhaustionAcceptanceState.hasRequestedAccept
         request.confidenceFloorOverride = adaptiveConfidenceFloor.floor(
             for: request.context.bundleIdentifier,
             now: Date()
@@ -1075,7 +1076,7 @@ extension SuggestionCoordinator {
         // Discarding the unusable answer hid the overlay, which closed the press's window; hold the
         // press again so the retry's first word is still written.
         armPostExhaustionAcceptance(windowSeconds: Self.requestedAcceptanceWindowSeconds)
-        postExhaustionAcceptanceState.queueAcceptIfArmed()
+        postExhaustionAcceptanceState.requestAcceptIfArmed()
         request.insists = true
         // Ban the opening the failed answer chose, so the next attempt cannot simply repeat it.
         request.retryBannedSeedToken = result.firstToken ?? request.retryBannedSeedToken
@@ -1274,7 +1275,7 @@ extension SuggestionCoordinator {
                          message: "Offered a local exact-prefix word ending.", normalizedOutput: fallback)
             } else {
                 // Read before the teardown below: hiding the overlay ends the pressed key's window.
-                let pressIsWaiting = postExhaustionAcceptanceState.hasQueuedAccept
+                let pressIsWaiting = postExhaustionAcceptanceState.hasRequestedAccept
                 let retryFailure: UnusableCompletionRetryPolicy.Failure?
                 if case let .suppress(verdict) = decision {
                     retireSuggestion(reason: "Overlay hidden because the completion failed the seam guard.")
@@ -1303,7 +1304,7 @@ extension SuggestionCoordinator {
             }
         }
         // A pressed accept key asked for this suggestion now, which overrides an earlier dismissal.
-        guard postExhaustionAcceptanceState.hasQueuedAccept || !wasDismissed(visibleText, context: liveContext) else {
+        guard postExhaustionAcceptanceState.hasRequestedAccept || !wasDismissed(visibleText, context: liveContext) else {
             retireSuggestion(reason: "Overlay hidden because this suggestion was explicitly dismissed.")
             qualityMetricsStore.recordSuppressed(reason: "explicitDismissal")
             return
@@ -1334,11 +1335,10 @@ extension SuggestionCoordinator {
             normalizedOutput: visibleText
         )
 
-        // If the user pressed Tab while this continuation was still regenerating, accept its first
-        // word now so rapid Tabbing keeps inserting words across the exhaustion boundary instead of
-        // stalling once the previous suggestion ran out. No-op when nothing was queued.
+        // A fresh suggestion ends any post-exhaustion Tab window. A Tab swallowed during that window
+        // is dropped rather than accepting this continuation, which did not exist when it was pressed.
         prepareContinuation(after: session, rawContext: rawContext)
-        flushQueuedPostExhaustionAcceptIfNeeded()
+        endPostExhaustionWindowForFreshSuggestion()
     }
 
     /// Shows a fresh session's ghost. A host prediction that appeared while the model was thinking

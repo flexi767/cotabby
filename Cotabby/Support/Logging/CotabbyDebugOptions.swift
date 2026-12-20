@@ -5,8 +5,11 @@ import os
 /// File overview:
 /// Centralizes Cotabby's developer-only runtime switches.
 ///
-/// Passing `-cotabby-debug` opts into local logs; screen captures need a second argument
-/// (`captureArtifactsLaunchArgument`). On-screen overlays have a separate, default-off setting so a development session can keep logging quietly.
+/// Passing `-cotabby-debug` opts into local logs, written owner-only under `~/Library/Logs/<app>/`
+/// (see `CotabbyDebugArtifacts`). Files that copy what is on screen (screenshot/OCR captures and the
+/// Chromium AX dump) need a second argument, `captureArtifactsLaunchArgument`. It works in release
+/// builds on purpose, so a user can collect diagnostics for a bug report. On-screen overlays have a
+/// separate, default-off setting so a development session can keep logging quietly.
 nonisolated enum CotabbyDebugOptions {
     static let launchArgument = "-cotabby-debug"
 
@@ -30,7 +33,7 @@ nonisolated enum CotabbyDebugOptions {
     /// collect them.
     static let captureArtifactsLaunchArgument = "-cotabby-capture-artifacts"
 
-    /// Whether this process may write those capture files (into `captureArtifactsDirectory`).
+    /// Whether this process may write those capture files (into `CotabbyDebugArtifacts`).
     static var isWritingCaptureArtifacts: Bool {
         writesCaptureArtifacts(
             arguments: ProcessInfo.processInfo.arguments,
@@ -46,14 +49,16 @@ nonisolated enum CotabbyDebugOptions {
             && environment["XCTestConfigurationFilePath"] == nil
     }
 
-    /// `~/Library/Logs/<app>/captures`, beside the JSONL logs, so one folder holds everything debug
-    /// mode keeps. Never the Desktop, which cloud sync and screen sharing expose.
-    static var captureArtifactsDirectory: URL? {
-        guard let libraryURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else {
-            return nil
-        }
-        let bundleName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? "Cotabby"
-        return libraryURL.appendingPathComponent("Logs/\(bundleName)/captures", isDirectory: true)
+    /// Whether the menu bar panel says that debug logging is on. Anything that can relaunch the
+    /// released app with the flag starts it writing prompts and screen captures to disk, so a
+    /// release build always shows it. Debug builds get the flag from the Xcode scheme on every run,
+    /// where the notice would only be noise.
+    static var showsDebugModeNotice: Bool {
+        #if DEBUG
+        false
+        #else
+        isEnabled
+        #endif
     }
 
     /// The swift-log floor applied to the always-on `OSLogHandler` and the debug-only file sinks.
